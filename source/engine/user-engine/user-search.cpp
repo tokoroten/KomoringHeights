@@ -96,6 +96,7 @@ void Search::clear() {
     komori::PathKeyInit();
   }
   g_option.Reload(Options);
+  komori::g_rule_f2.store(g_option.rule_f2);
 
 #if defined(USE_DEEP_DFPN)
   auto d = g_option.deep_dfpn_d_;
@@ -169,7 +170,7 @@ void Thread::search() {
 // TSUME fork: batch mode
 //
 //   tsume-batch [hash=<MB>] [nodes=<default budget>] [post=None|UpperBound|Full] [in=<path>] [out=<path>]
-//               [cert=0|1] [certnodes=<extra nodes>] [certsteps=<builder steps>] [certoracle=<nodes per nm2 query>]
+//               [rulef=0|2] [cert=0|1] [certnodes=<extra nodes>] [certsteps=<builder steps>] [certoracle=<nodes per nm2 query>]
 //
 // Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
 // line "end". Each question is searched with 1 thread, an exact node limit, and a cleared transposition table, so the
@@ -177,7 +178,7 @@ void Thread::search() {
 //
 // Input fields : "id" (any JSON value, echoed; "qid" also accepted), "sfen" + optional "moves" (array of USI moves)
 //                or "position" (the USI position command without the word "position"), optional "nodes"
-//                (budget, 0 = unlimited).
+//                (budget, 0 = unlimited), optional "rulef" (0 or 2: rule F2, futile interpositions are no replies).
 // Output fields: "id", "verdict" ("mate" | "nomate" | "unknown" | "error"), "state" (root NodeState), "nodes",
 //                "rootOr", "mateLen" and "pv" (mate only), "ms" (wall time, not deterministic), "error".
 //                With cert=1 (or "cert": true in the question): "cert" = {"kind", "built", "certificate", "positions",
@@ -232,7 +233,8 @@ std::optional<std::string> BatchParse(const std::string& line,
                                       std::string& sfen,
                                       std::vector<std::string>& moves,
                                       std::uint64_t& nodes,
-                                      bool& cert) {
+                                      bool& cert,
+                                      int& rulef) {
   std::map<std::string, std::string> obj;
   if (!komori::tjson::ParseObject(line, obj)) {
     return std::string{"bad json"};
@@ -248,6 +250,13 @@ std::optional<std::string> BatchParse(const std::string& line,
       return std::string{"bad nodes"};
     }
     nodes = *v;
+  }
+  if (obj.count("rulef")) {
+    const auto v = komori::tjson::DecodeUint(obj["rulef"]);
+    if (!v || (*v != 0 && *v != 2)) {
+      return std::string{"bad rulef (0 or 2)"};
+    }
+    rulef = static_cast<int>(*v);
   }
   if (obj.count("cert")) {
     cert = (obj["cert"] == "true" || obj["cert"] == "1");
@@ -305,6 +314,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   std::uint64_t cert_nodes = 10000000;
   std::uint64_t cert_steps = 1000000;
   std::uint64_t cert_oracle = 200000;
+  int rulef_default = 0;
   std::string arg;
   while (is >> arg) {
     const auto eq = arg.find('=');
@@ -331,6 +341,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       cert_steps = std::stoull(val);
     } else if (key == "certoracle") {
       cert_oracle = std::stoull(val);
+    } else if (key == "rulef") {
+      rulef_default = std::stoi(val);
     }
   }
 
@@ -383,7 +395,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     std::vector<std::string> moves;
     std::uint64_t nodes = default_nodes;
     bool cert = cert_default;
-    auto error = BatchParse(line, id, sfen, moves, nodes, cert);
+    int rulef = rulef_default;
+    auto error = BatchParse(line, id, sfen, moves, nodes, cert, rulef);
     if (!error) {
       error = BatchSetPosition(pos, states, sfen, moves);
     }
@@ -396,6 +409,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     const bool root_or = IsPosOrNode(pos);
     const std::string root_sfen = pos.sfen();
     g_option.nodes_limit = nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes;
+    g_option.rule_f2 = (rulef == 2);
+    komori::g_rule_f2.store(g_option.rule_f2);
     g_searcher.SetOption(g_option);
     g_searcher.Clear();
     g_search_result = komori::NodeState::kUnknown;
@@ -433,6 +448,9 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     os << "{\"id\":" << id << ",\"verdict\":\"" << verdict << "\",\"state\":\"" << BatchStateName(state)
        << "\",\"nodes\":" << searched << ",\"rootOr\":" << (root_or ? "true" : "false")
        << ",\"rootSfen\":" << komori::tjson::Quote(root_sfen);
+    if (rulef != 0) {
+      os << ",\"rulef\":" << rulef;
+    }
     if (state == komori::NodeState::kProven) {
       const auto& best = g_searcher.BestMoves();
       os << ",\"mateLen\":" << best.size() << ",\"pv\":[";

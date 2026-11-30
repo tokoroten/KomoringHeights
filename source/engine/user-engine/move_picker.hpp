@@ -9,6 +9,7 @@
 
 #include "initial_estimation.hpp"
 #include "node.hpp"
+#include "rule_f.hpp"
 #include "typedefs.hpp"
 
 namespace komori {
@@ -80,12 +81,40 @@ class MovePicker {
     std::copy(first, first + count, move_list_.begin());
     size_ = count;
 
+    // TSUME fork: 規約 F2（古典的な無駄合）。玉方の局面で、合法手がすべて王手の線上への打つ手なら、
+    // 無駄合（取られて、そのあとも無駄合だけで詰む合駒）を応手から外す。
+    if (!or_node && size_ > 0 && g_rule_f2.load(std::memory_order_relaxed)) {
+      RemoveFutileDrops(const_cast<Position&>(n.Pos()));
+    }
+
     // オーダリング情報を付加したほうが定数倍速くなる
     if (ordering) {
       for (auto& move : *this) {
         move.value = MoveBriefEvaluation(n, move.move);
       }
     }
+  }
+
+  /// TSUME fork: 規約 F2 の無駄合を外す（rule_f.hpp）
+  void RemoveFutileDrops(Position& pos) {
+    const Square s = rule_f::InterposableChecker(pos);
+    if (s == SQ_NB) {
+      return;
+    }
+    const Bitboard line = between_bb(s, pos.king_square(pos.side_to_move()));
+    for (std::size_t i = 0; i < size_; ++i) {
+      const Move m = move_list_[i].move;
+      if (!is_drop(m) || !line.test(to_sq(m))) {
+        return;  // 打つ合駒でない応手がある: F2 は当たらない
+      }
+    }
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < size_; ++i) {
+      if (!rule_f::IsFutileDrop(pos, s, move_list_[i].move, 0)) {
+        move_list_[kept++] = move_list_[i];
+      }
+    }
+    size_ = kept;
   }
 
   /// 現局面の合法手の個数を返す。
