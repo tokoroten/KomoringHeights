@@ -11,6 +11,9 @@ Checks
      nodes in [budget, budget + 64]; the same budget gives the same node count wherever it sits in the batch.
   3. Order independence: the same questions in reverse order in another process give the same answers.
   4. Bad input (bad JSON, illegal move, missing sfen) gives verdict "error" and the batch goes on.
+  5. With cert=1 every mate / nomate answer of tests/cases.jsonl has a certificate (m1 / nm2) that this engine's
+     own replay (tsume-describe, the rules of TSUME's verify_certificate) accepts. TSUME's checker itself is run
+     outside this test (cert-emit verify, docs/tsume/README.md).
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -38,6 +41,17 @@ def run_batch(binary, lines, hash_mb):
         print(p.stdout[-2000:], p.stderr[-2000:])
         raise SystemExit(f'expected {len(lines)} answers, got {len(out)}')
     return out
+
+
+def run_lines(binary, command, text):
+    if binary.startswith('docker:'):
+        cmd = ['docker', 'run', '--rm', '-i', '--cpus', '1', '-v', 'E:/GitHub/KomoringHeights:/src', 'kh-build:jammy',
+               binary[7:], command, ',', 'quit']
+    else:
+        cmd = [binary, command, ',', 'quit']
+    p = subprocess.run(cmd, input=text, capture_output=True, text=True, creationflags=FLAGS,
+                       env={**os.environ, 'MSYS_NO_PATHCONV': '1'})
+    return p.stdout.splitlines()
 
 
 def main():
@@ -100,6 +114,21 @@ def main():
     errs = {r['id']: r for r in out1 if r['verdict'] == 'error'}
     ok = set(errs) == {'bad-move', 'no-sfen', None}
     print('4. errors:', {k: v['error'] for k, v in errs.items()}, 'ok' if ok else 'FAIL')
+    fails += not ok
+    # 5. certificates
+    cert_out = run_batch(binary, [json.dumps({**q, 'cert': True}) for q in qs], hash_mb)
+    nl = chr(10)
+    feed = ''.join(json.dumps({'sfen': r['rootSfen'], 'certificate': r['cert']['certificate']}) + nl
+                   for r in cert_out if r.get('cert', {}).get('built'))
+    lines = [l for l in run_lines(binary, 'tsume-describe', feed + 'end' + nl)
+             if 'accepted' in l or 'rejected' in l]
+    built = [r for r in cert_out if r.get('cert', {}).get('built')]
+    kinds_ok = all((r['verdict'] == 'mate') == (r['cert']['kind'] == 'm1') for r in built)
+    accepted = sum(1 for l in lines if 'accepted' in l)
+    same_answers = all(r['nodes'] == by_id[r['id']][0]['nodes'] for r in cert_out)
+    ok = len(built) == len(qs) and accepted == len(built) and kinds_ok and same_answers
+    print(f'5. certificates: built {len(built)}/{len(qs)}, accepted by replay {accepted}, kinds match {kinds_ok}, '
+          f'search nodes unchanged {same_answers}', 'ok' if ok else 'FAIL')
     fails += not ok
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)
