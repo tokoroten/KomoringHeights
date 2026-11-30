@@ -137,7 +137,11 @@ void KomoringHeights::Init(const EngineOption& option, std::uint32_t num_threads
     std::ifstream ifs(tt_read_path, std::ios::binary);
     if (ifs) {
       sync_cout << "info string load_path: " << tt_read_path << sync_endl;
-      tt_.Load(ifs);
+      if (!tt_.Load(ifs, static_cast<std::uint64_t>(option_.futile_interposition))) {
+        // 印の無い古い形式か、無駄合の扱いが違う表は使わない（手数の上限のところで結果が誤りになりうる）
+        sync_cout << "info string error: ignored " << tt_read_path
+                  << " (old format or saved with another FutileInterposition)" << sync_endl;
+      }
     }
   }
 #endif  // defined(USE_TT_SAVE_AND_LOAD)
@@ -174,7 +178,7 @@ NodeState KomoringHeights::Search(const Position& n, bool is_root_or_node) {
     std::ofstream ofs(tt_write_path, std::ios::binary);
     if (ofs) {
       sync_cout << "info string save_path: " << tt_write_path << sync_endl;
-      tt_.Save(ofs);
+      tt_.Save(ofs, static_cast<std::uint64_t>(option_.futile_interposition));
     }
   }
 #endif  // defined(USE_TT_SAVE_AND_LOAD)

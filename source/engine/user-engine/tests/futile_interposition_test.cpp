@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <string>
+#include <vector>
 
 #include "../futile_interposition.hpp"
 #include "test_lib.hpp"
@@ -18,6 +20,25 @@ class FutileInterpositionTest : public ::testing::Test {
     TestNode excluded{sfen, false};
     komori::g_exclude_futile_drops = false;
     return {plain.MovePicker().size(), excluded.MovePicker().size()};
+  }
+
+  /// `sfen` の玉方の局面で、合駒 `drop` が無駄合かどうか（キャッシュを通さずに1手ずつ判定する）
+  static bool IsFutileDrop(const std::string& sfen, Move drop) {
+    TestNode n{sfen, false};
+    const Square checker_sq = komori::futile::InterposableChecker(n.Pos());
+    return komori::futile::IsFutileDrop(n.Pos(), checker_sq, drop, 0);
+  }
+
+  /// `sfen` の玉方の局面で、無駄合を除いたあとに残る手
+  static std::vector<Move> KeptMoves(const std::string& sfen) {
+    komori::g_exclude_futile_drops = true;
+    TestNode n{sfen, false};
+    komori::g_exclude_futile_drops = false;
+    std::vector<Move> moves;
+    for (const auto& m : n.MovePicker()) {
+      moves.push_back(m.move);
+    }
+    return moves;
   }
 
   static bool IsFutileMated(const std::string& sfen) {
@@ -94,4 +115,63 @@ TEST_F(FutileInterpositionTest, OrNodeIsNotFiltered) {
   komori::g_exclude_futile_drops = true;
   TestNode excluded{sfen, true};
   EXPECT_EQ(plain.MovePicker().size(), excluded.MovePicker().size());
+}
+
+TEST_F(FutileInterpositionTest, NoPromotionOutsideZone) {
+  // 2五の合駒は3五の飛車で取れるが、2五も3五も敵陣ではないので成れない。不成で取ると、角の利きが止まって玉が1六へ
+  // 逃げられるので、無駄合ではない（成って取れるとみなすと、竜の利きで詰むので無駄合と誤って判定する）。
+  const std::string sfen = "9/9/5B1G1/8p/6R1k/9/6G2/9/9 w g 1";
+  const auto [plain, excluded] = CountReplies(sfen);
+  EXPECT_EQ(plain, 1);
+  EXPECT_EQ(excluded, plain);
+  EXPECT_FALSE(IsFutileMated(sfen));
+}
+
+TEST_F(FutileInterpositionTest, DependsOnInterposedPiece) {
+  // 1七の金合は飛車で取られて詰む（玉方に持ち駒の桂しか残らず、桂は1八に打てない）ので無駄合。
+  // 1七の桂合は、飛車で取られたあと1八へ金合ができ、それを取ると玉で取り返せるので無駄合ではない。
+  // 同じ升への合駒でも、駒の種類で判定が変わる。
+  const std::string sfen = "9/9/9/9/9/8R/9/9/6G1k w gn 1";
+  const auto [plain, excluded] = CountReplies(sfen);
+  EXPECT_EQ(plain, 3);  // G*1g, G*1h, N*1g
+  EXPECT_EQ(excluded, plain - 1);
+  EXPECT_FALSE(IsFutileMated(sfen));
+  EXPECT_TRUE(IsFutileDrop(sfen, make_move_drop(GOLD, SQ_17, WHITE)));
+  EXPECT_FALSE(IsFutileDrop(sfen, make_move_drop(KNIGHT, SQ_17, WHITE)));
+}
+
+TEST_F(FutileInterpositionTest, NoPromotionOutsideZone2) {
+  // 2八の飛合を2七の飛車で取れるが、2七も2八も敵陣ではないので成れない。不成で取ると角の利きが止まり、玉は1九の香を
+  // 取って逃げられるので、無駄合ではない。
+  const std::string sfen = "9/9/9/9/9/9/6BR1/5K3/7kL w r 1";
+  const auto [plain, excluded] = CountReplies(sfen);
+  EXPECT_EQ(plain, 1);
+  EXPECT_EQ(excluded, plain);
+  EXPECT_FALSE(IsFutileMated(sfen));
+  EXPECT_FALSE(IsFutileDrop(sfen, make_move_drop(ROOK, SQ_28, WHITE)));
+}
+
+TEST_F(FutileInterpositionTest, PromotionInZone) {
+  // 上の形を敵陣に移したもの。2二の飛合を2三の飛車が成って取ると、竜の利きで1一の銀を取り返せず詰む。
+  // 成って取る手は合法なので、無駄合とする。
+  const std::string sfen = "7kS/5G3/7RS/5B3/9/9/9/9/9 w r 1";
+  const auto [plain, excluded] = CountReplies(sfen);
+  EXPECT_EQ(plain, 1);
+  EXPECT_EQ(excluded, 0);
+  EXPECT_TRUE(IsFutileMated(sfen));
+}
+
+TEST_F(FutileInterpositionTest, DependsOnInterposedPiece2) {
+  // 1七の歩合は飛車で取られると桂しか残らず、桂は1八に打てないので詰む（無駄合）。1七の桂合は、取られたあと1八へ
+  // 歩合ができ、それを取ると玉で取り返せるので無駄合ではない。生成の順（歩が先）によらず、桂合を残す。
+  const std::string sfen = "9/9/9/9/9/8R/9/9/6K1k w np 1";
+  EXPECT_TRUE(IsFutileDrop(sfen, make_move_drop(PAWN, SQ_17, WHITE)));
+  EXPECT_FALSE(IsFutileDrop(sfen, make_move_drop(KNIGHT, SQ_17, WHITE)));
+  EXPECT_FALSE(IsFutileDrop(sfen, make_move_drop(PAWN, SQ_18, WHITE)));
+  const auto kept = KeptMoves(sfen);
+  const auto has = [&](Move m) { return std::find(kept.begin(), kept.end(), m) != kept.end(); };
+  EXPECT_EQ(kept.size(), 2);
+  EXPECT_FALSE(has(make_move_drop(PAWN, SQ_17, WHITE)));
+  EXPECT_TRUE(has(make_move_drop(KNIGHT, SQ_17, WHITE)));
+  EXPECT_TRUE(has(make_move_drop(PAWN, SQ_18, WHITE)));
 }

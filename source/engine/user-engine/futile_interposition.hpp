@@ -4,9 +4,7 @@
 #ifndef KOMORI_FUTILE_INTERPOSITION_HPP_
 #define KOMORI_FUTILE_INTERPOSITION_HPP_
 
-#include <array>
 #include <atomic>
-#include <cstdint>
 
 #include "../../position.h"
 
@@ -31,8 +29,9 @@ inline std::atomic<bool> g_exclude_futile_drops{false};
  * - 玉方の局面 E が「無駄合だけで詰んでいる」とは、E に合法手がないか、E が判定の対象で E の合法手がすべて無駄合で
  *   あることである。
  *
- * 取るたびに王手の線は短くなるので、再帰は高々7段で終わる。判定は盤面だけで決まり、探索の深さや詰み手数の上限には
- * 依存しない。また、合駒の駒の種類や玉方の持ち駒にも依存しない（取ったあとの盤面は合駒の駒の種類によらないため）。
+ * 取るたびに王手の線は短くなるので、再帰は高々7段で終わる。判定は局面だけで決まり、探索の深さや詰み手数の上限には
+ * 依存しない。合駒の駒の種類には依存する（取った駒は攻方の持ち駒になり、その後の王手の成否や玉方の次の合駒が変わる）。
+ * そのため、判定は合駒の手ごとに行う。
  *
  * これは、合駒をすぐに王手の駒で取って詰むもの（例外無駄合 X 型）と、それが連続するものを無駄合とする判定である。
  * 玉方にほかの応手がある局面の合駒は、無駄合とは判定しない。
@@ -81,6 +80,10 @@ inline bool IsFutileDrop(Position& pos, Square checker_sq, Move drop, int depth)
     if (promote && !(type_of(pc) < GOLD && type_of(pc) != KING)) {
       continue;
     }
+    // 成れるのは移動元か移動先が敵陣のときだけ。pseudo_legal_s / legal はこれを確かめない（生成器の手が前提のため）
+    if (promote && !canPromote(pos.side_to_move(), checker_sq, to)) {
+      continue;
+    }
     const Move capture = promote ? make_move_promote(checker_sq, to, pc) : make_move(checker_sq, to, pc);
     if (!pos.pseudo_legal_s<true>(capture) || !pos.legal(capture) || !pos.gives_check(capture)) {
       continue;
@@ -98,38 +101,6 @@ inline bool IsFutileDrop(Position& pos, Square checker_sq, Move drop, int depth)
   pos.undo_move(drop);
   return futile;
 }
-
-/**
- * @brief 合駒の升ごとに `IsFutileDrop()` の結果を覚えておくクラス。
- *
- * 同じ局面の合駒が無駄合かどうかは合駒の升だけで決まり、駒の種類にはよらない。そのため、同じ局面の合駒については
- * 升ごとに1回だけ判定すればよい。1つの局面の中だけで使うこと。
- */
-class FutileDropCache {
- public:
-  /**
-   * @brief 合駒 `drop` が無駄合かどうかを判定する。同じ升への合駒の判定結果があればそれを返す。
-   * @param pos        玉方の局面（王手されている）
-   * @param checker_sq 王手している駒の升
-   * @param drop       王手の線上への打つ手
-   * @param depth      再帰の深さ
-   * @return `drop` が無駄合なら true
-   */
-  bool IsFutileDrop(Position& pos, Square checker_sq, Move drop, int depth) {
-    auto& result = results_[to_sq(drop)];
-    if (result == kUnknown) {
-      result = futile::IsFutileDrop(pos, checker_sq, drop, depth) ? kFutile : kNotFutile;
-    }
-    return result == kFutile;
-  }
-
- private:
-  static constexpr std::uint8_t kUnknown = 0;    ///< 未判定
-  static constexpr std::uint8_t kFutile = 1;     ///< 無駄合
-  static constexpr std::uint8_t kNotFutile = 2;  ///< 無駄合ではない
-
-  std::array<std::uint8_t, SQ_NB> results_{};  ///< 升ごとの判定結果
-};
 
 /**
  * @brief 玉方の局面 `pos` が無駄合だけで詰んでいるかどうかを判定する。
@@ -154,9 +125,8 @@ inline bool IsFutileMated(Position& pos, int depth) {
     }
   }
 
-  FutileDropCache cache;
   for (const auto& m : moves) {
-    if (!cache.IsFutileDrop(pos, checker_sq, m.move, depth)) {
+    if (!IsFutileDrop(pos, checker_sq, m.move, depth)) {
       return false;
     }
   }

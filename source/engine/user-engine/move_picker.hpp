@@ -116,11 +116,10 @@ class MovePicker {
       }
     }
 
-    // 無駄合かどうかは合駒の升だけで決まる（駒の種類によらない）ので、升ごとに1回だけ判定する
-    futile::FutileDropCache cache;
+    // 無駄合かどうかは合駒の駒の種類にもよるので、合駒の手ごとに判定する
     std::size_t kept = 0;
     for (std::size_t i = 0; i < size_; ++i) {
-      if (!cache.IsFutileDrop(pos, checker_sq, move_list_[i].move, 0)) {
+      if (!futile::IsFutileDrop(pos, checker_sq, move_list_[i].move, 0)) {
         move_list_[kept++] = move_list_[i];
       }
     }
