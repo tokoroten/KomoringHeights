@@ -17,6 +17,7 @@
 #include "initial_estimation.hpp"
 #include "move_picker.hpp"
 #include "node.hpp"
+#include "portable_sort.hpp"
 #include "ranges.hpp"
 #include "transposition_table.hpp"
 
@@ -213,7 +214,7 @@ class LocalExpansion {
       }
     }
 
-    std::sort(idx_.begin(), idx_.end(), MakeComparer());
+    PortableSort(idx_.begin(), idx_.end(), MakeComparer());
     RecalcDelta();
   }
 
