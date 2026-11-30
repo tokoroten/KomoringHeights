@@ -43,6 +43,8 @@ class KomoringHeights {
   void Init(const EngineOption& option, std::uint32_t num_threads);
   /// 置換表の内容をすべて削除する。ベンチマーク用。
   void Clear();
+  /// TSUME fork: Clear() で使い始めたエントリだけを消す（1 スレッドのときだけ使うこと）
+  void SetUsedEntryLog(bool enable) { tt_.SetUsedEntryLog(enable); }
   /// TSUME fork: 置換表を作り直さずに探索オプションだけを差し替える（まとめ流しで問いごとの予算を変える）
   void SetOption(const EngineOption& option) { option_ = option; }
 

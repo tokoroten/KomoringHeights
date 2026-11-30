@@ -285,6 +285,7 @@ class Query {
       itr->lock();
       if (itr->IsNull()) {
         itr->Init(board_key_, hand);
+        itr.NoteUsed();
         return cached_entry_ = &*itr;
       }
 

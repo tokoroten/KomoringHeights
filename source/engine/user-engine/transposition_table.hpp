@@ -99,6 +99,12 @@ class TranspositionTableImpl {
   }
 
   /**
+   * @brief `Clear()` で、通常テーブルの使い始めたエントリだけを消すようにする（1 スレッドの探索のときだけ）。
+   * @param enable 有効にするなら true
+   */
+  void SetUsedEntryLog(bool enable) { regular_table_.SetUsedEntryLog(enable); }
+
+  /**
    * @brief 局面 `n` のエントリを読み書きするためのクエリを返す
    * @param n 現局面
    * @return クエリ
