@@ -7,7 +7,7 @@
 set -eu
 PLAT=${1:?win|linux}
 NAME=${2:-dev}
-ROOT=$(cd "$(dirname "$0")/.." && pwd)
+ROOT=${KH_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
 JOBS=${JOBS:-4}
 case "$PLAT" in
   win)

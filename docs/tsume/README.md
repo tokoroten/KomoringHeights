@@ -117,7 +117,12 @@ TSUME's checker was run as a separate process: `tsume/reports/work/cert-emit/tar
 - Six hard nomate positions (kh1, kh2 and bench200's k0190, k0200, k0280, k0287): 6/6 built and accepted. Sizes vs
   TSUME's prover: kh1 354 B (TSUME 422 B), k0287 1.7 KB (1.1 KB), k0280 4.7 KB (3.4 KB), kh2 32 KB (15.5 KB),
   k0200 92 KB (14 KB), k0190 103 KB (54 KB).
-- Full 3,575-question run: see `tsume/reports/work/kh-fork-1130/STATUS.md` (numbers filled in when the run ends).
+- Full 3,575-question run (kh-verify-1130 inputs, Threads 1, hash 1024 MB, `cert=1`): the search part (verdict and
+  nodes, certificate nodes subtracted) equals 1.1.0 on 3,575/3,575. 3,531 certificates built, **3,531/3,531
+  accepted** (m1 161, nm2 3,370 of which 95 by the BFS fallback). Not built: 39 nm2 (certificate node budget of
+  10 M), 5 unknown (search budget). Cost: search 418 M nodes / 548 s, certificates 1,021 M extra nodes / 1,554 s
+  (3.84x wall). Sizes: m1 median 50 B (max 582 KB), nm2 median 64 B (max 186 KB); ratio to TSUME's prover median
+  1.00, p90 1.47, max 64.
 
 ## Open issues
 
