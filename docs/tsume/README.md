@@ -135,3 +135,14 @@ TSUME's checker was run as a separate process: `tsume/reports/work/cert-emit/tar
 - More than 110 moves at a node is refused (error), not supported; no real position with more was found to test it.
 - Multi-thread search is untouched (certificates and exact limits are single-thread only).
 - Rule F (classical futile interposition) mode: not started.
+
+## Measurements (2026-12-01 JST)
+
+- Stage 1 table size and budget (bench200 wrong checks, 3,575 questions, 1 thread): the number of unresolved
+  questions does not depend on USI_Hash (13 at 10 M nodes, 5 at 20 M for 256 MB, 1 GB and 4 GB); resident memory
+  beyond the table is 16-17 MB; the per-question table clear dominated the cost for large tables. Adopted: 256 MB,
+  20 M nodes. Details in TSUME's `reports/work/kh-fork-1130/STATUS.md`.
+- `clearlog=1` (default): the per-question clear resets only the entries used since the last clear (UsedIndexLog;
+  commit "perf: clear only the entries used since the last clear"). On the 3,575 questions at 256 MB / 20 M,
+  verdicts, nodes, PVs and GC counts equal the full clear; process CPU 719 s -> 522 s, weighted CPU per 10,000
+  catalog rows 5,920 s -> 2,473 s.
