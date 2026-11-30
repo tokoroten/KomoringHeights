@@ -199,7 +199,7 @@ class RegularTable {
    */
   void SetUsedEntryLog(bool enable) {
     use_used_log_ = enable;
-    used_log_.Overflow();
+    used_log_.SetEnabled(enable);
   }
 
   /**
@@ -218,7 +218,9 @@ class RegularTable {
     const Key hash_low = board_key & Key{0xffff'ffffULL};
     auto idx = (hash_low * entries_.size()) >> 32;
     auto data = entries_.data();
-    return {data + idx, data, data + entries_.size(), use_used_log_ ? &used_log_ : nullptr};
+    // 記録を使わないときも渡す（そのあいだ記録は常にあふれていて何も書かない）。記録を使い始める前に作った
+    // ポインタも、使い始めたあとは書くようにするため
+    return {data + idx, data, data + entries_.size(), &used_log_};
   }
 
   /**

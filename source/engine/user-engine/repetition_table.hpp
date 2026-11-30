@@ -96,6 +96,8 @@ class RepetitionTable {
       entries_per_generation_ = std::max<std::size_t>(table_size / kGenerationPerTableSize, 1);
       hash_table_.resize(table_size);
       hash_table_.shrink_to_fit();
+      // 千日手表への書き込みはロックの中なので、多スレッドでも記録を使える
+      used_log_.SetEnabled(true);
       used_log_.SetLimit(table_size / 8, table_size);
       Clear();
     }

@@ -31,7 +31,25 @@ class UsedIndexLog {
    */
   void SetLimit(std::size_t limit, std::size_t table_size) {
     limit_ = static_cast<std::uint64_t>(table_size) > kMaxTableSize ? 0 : limit;
-    indices_.reserve(std::min<std::size_t>(limit_, 4096));
+    // 探索中に確保し直さないよう、上限まで先に確保する（表の 1/8 × 4 バイト）。使わないときは確保しない
+    indices_.clear();
+    indices_.shrink_to_fit();
+    if (enabled_) {
+      indices_.reserve(limit_);
+    }
+    Overflow();
+  }
+  /**
+   * @brief 記録を使うかどうかを設定し、次の消去を表全体の走査にする。
+   *
+   * 使わないあいだは常に「あふれ」のままで、`Add()` は何も書かない（多スレッドの探索から呼ばれてもよい）。
+   * 使うあいだは 1 スレッドで探索すること。
+   */
+  void SetEnabled(bool enabled) {
+    enabled_ = enabled;
+    if (enabled_ && indices_.capacity() < limit_) {
+      indices_.reserve(limit_);
+    }
     Overflow();
   }
   /// 添字 `idx` の要素を使い始めたことを覚える
@@ -39,7 +57,8 @@ class UsedIndexLog {
     if (overflow_) {
       return;
     }
-    if (indices_.size() >= limit_ || static_cast<std::uint64_t>(idx) >= kMaxTableSize) {
+    if (indices_.size() >= limit_ || indices_.size() >= indices_.capacity() ||
+        static_cast<std::uint64_t>(idx) >= kMaxTableSize) {
       Overflow();
       return;
     }
@@ -52,7 +71,7 @@ class UsedIndexLog {
   /// 消去が終わったので、覚えた添字を捨てて記録をやり直す
   void Reset() noexcept {
     indices_.clear();
-    overflow_ = (limit_ == 0);
+    overflow_ = (limit_ == 0 || !enabled_);
   }
 
  private:
@@ -62,6 +81,7 @@ class UsedIndexLog {
   std::vector<std::uint32_t> indices_;  ///< 使い始めた要素の添字
   std::size_t limit_{0};                ///< 覚える数の上限
   bool overflow_{true};                 ///< 上限を超えたか、要素を動かしたか
+  bool enabled_{false};                 ///< 記録を使うか（`SetEnabled()`）
 };
 }  // namespace komori::tt
 
