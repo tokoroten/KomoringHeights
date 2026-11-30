@@ -170,7 +170,7 @@ void Thread::search() {
 // TSUME fork: batch mode
 //
 //   tsume-batch [hash=<MB>] [nodes=<default budget>] [post=None|UpperBound|Full] [in=<path>] [out=<path>]
-//               [rulef=0|2] [cert=0|1] [certnodes=<extra nodes>] [certsteps=<builder steps>] [certoracle=<nodes per nm2 query>]
+//               [rulef=0|2] [clearlog=1|0] [cert=0|1] [certnodes=<extra nodes>] [certsteps=<builder steps>] [certoracle=<nodes per nm2 query>]
 //
 // Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
 // line "end". Each question is searched with 1 thread, an exact node limit, and a cleared transposition table, so the
@@ -316,6 +316,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   std::uint64_t cert_steps = 1000000;
   std::uint64_t cert_oracle = 200000;
   int rulef_default = 0;
+  bool clear_log = true;
   std::string arg;
   while (is >> arg) {
     const auto eq = arg.find('=');
@@ -344,6 +345,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       cert_oracle = std::stoull(val);
     } else if (key == "rulef") {
       rulef_default = std::stoi(val);
+    } else if (key == "clearlog") {
+      clear_log = (val == "1" || val == "true");
     }
   }
 
@@ -354,6 +357,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   Options["NodesLimit"] = std::string("0");
   Options["ExactNodesLimit"] = std::string("true");
   is_ready();
+  // 1 スレッドなので、問いごとの表の消去は使い始めたエントリだけでよい（全体を消したのと同じ中身になる）
+  g_searcher.SetUsedEntryLog(clear_log);
   g_option.silent = true;
   g_option.exact_nodes_limit = true;
 
@@ -419,7 +424,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     komori::tt::g_gc_count_regular.store(0);
     komori::tt::g_gc_count_repetition.store(0);
     g_search_result = komori::NodeState::kUnknown;
-    g_cert_mode = cert;
+    // 証明書は TSUME の検査器の規約（無駄合も応手）で作るので、無駄合を除いた探索からは作れない
+    g_cert_mode = cert && rulef == 0;
     g_cert_nodes = cert_nodes;
     g_cert_steps = cert_steps;
     g_cert_oracle = cert_oracle;
@@ -441,6 +447,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       verdict = "mate";
     } else if (state == komori::NodeState::kDisproven || state == komori::NodeState::kRepetition) {
       verdict = "nomate";
+    }
+
+    if (cert && rulef != 0 && (verdict == "mate" || verdict == "nomate")) {
+      g_cert_result.kind = verdict == "mate" ? "m1" : "nm2";
+      g_cert_result.built = false;
+      g_cert_result.reason = "certificates need rulef=0";
     }
 
     if (komori::g_move_overflow.load()) {
@@ -484,6 +496,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     os << ",\"ms\":" << std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count() << "}";
     *out << os.str() << std::endl;
   }
+  g_searcher.SetUsedEntryLog(false);
   g_batch_mode = false;
 }
 
