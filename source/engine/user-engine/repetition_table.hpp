@@ -4,9 +4,9 @@
 #ifndef KOMORI_REPETITION_TABLE_HPP_
 #define KOMORI_REPETITION_TABLE_HPP_
 
-#include <optional>
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <shared_mutex>
 #include <vector>
 
@@ -166,6 +166,8 @@ class RepetitionTable {
 
   /// 置換表のメモリ使用率を求める。
   double HashRate() const {
+    // TSUME fork: Insert() が書き換える数を読むので、同じロックを取る（多スレッドのデータ競合を避ける）
+    const std::shared_lock lock(lock_);
     const auto prev_gc = (next_gc_ - kGcKeepGeneration - kGcDuration);
     const auto num_entries =
         (generation_ - prev_gc) * entries_per_generation_ + (entry_count_ % entries_per_generation_);

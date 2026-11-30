@@ -8,16 +8,17 @@
 
 namespace komori {
 namespace detail {
+// TSUME fork: 深さ kDepthMax の局面（探索の打ち切り）でも子の経路ハッシュを作るので、添字 kDepthMax まで用意する
 /// 移動元に関する経路ハッシュ値
-inline HASH_KEY g_move_from[SQ_NB_PLUS1][komori::kDepthMax];
+inline HASH_KEY g_move_from[SQ_NB_PLUS1][komori::kDepthMax + 1];
 /// 移動先に関する経路ハッシュ値
-inline HASH_KEY g_move_to[SQ_NB_PLUS1][komori::kDepthMax];
+inline HASH_KEY g_move_to[SQ_NB_PLUS1][komori::kDepthMax + 1];
 /// 成りを区別するための経路ハッシュ値
-inline HASH_KEY g_promote[komori::kDepthMax];
+inline HASH_KEY g_promote[komori::kDepthMax + 1];
 /// 駒打ちに関する経路ハッシュ値
-inline HASH_KEY g_dropped_pr[PIECE_HAND_NB][komori::kDepthMax];
+inline HASH_KEY g_dropped_pr[PIECE_HAND_NB][komori::kDepthMax + 1];
 /// 駒強奪（無駄合防止探索用）に関する経路ハッシュ値
-inline HASH_KEY g_stolen_pr[PIECE_HAND_NB][komori::kDepthMax];
+inline HASH_KEY g_stolen_pr[PIECE_HAND_NB][komori::kDepthMax + 1];
 }  // namespace detail
 
 /**
@@ -41,8 +42,8 @@ inline void PathKeyInit() {
     }
   }
 
-  for (auto& promote_entry : g_promote) {
-    SET_HASH(promote_entry, rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>());
+  for (std::size_t depth = 0; depth < kDepthMax; ++depth) {
+    SET_HASH(g_promote[depth], rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>());
   }
 
   for (PieceType pr = NO_PIECE_TYPE; pr < PIECE_HAND_NB; ++pr) {
@@ -50,6 +51,17 @@ inline void PathKeyInit() {
       SET_HASH(g_dropped_pr[pr][depth], rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>());
       SET_HASH(g_stolen_pr[pr][depth], rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>());
     }
+  }
+
+  // TSUME fork: 添字 kDepthMax の分は最後に作る（深さ kDepthMax 未満の値は 1.1.0 と同じ）
+  for (const auto sq : SQ) {
+    SET_HASH(g_move_from[sq][kDepthMax], rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>());
+    SET_HASH(g_move_to[sq][kDepthMax], rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>());
+  }
+  SET_HASH(g_promote[kDepthMax], rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>());
+  for (PieceType pr = NO_PIECE_TYPE; pr < PIECE_HAND_NB; ++pr) {
+    SET_HASH(g_dropped_pr[pr][kDepthMax], rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>());
+    SET_HASH(g_stolen_pr[pr][kDepthMax], rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>(), rng.rand<Key>());
   }
 }
 

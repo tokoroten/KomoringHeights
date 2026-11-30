@@ -9,6 +9,7 @@
 #include "../../usi.h"
 #include "komoring_heights.hpp"
 #include "path_keys.hpp"
+#include "rule_f.hpp"
 #include "thread_initialization.hpp"
 #include "tsume_json.hpp"
 #include "typedefs.hpp"
@@ -170,7 +171,7 @@ void Thread::search() {
 // ---------------------------------------------------------------------------
 // TSUME fork: batch mode
 //
-//   tsume-batch [hash=<MB>] [nodes=<default budget>] [post=None|UpperBound|Full] [in=<path>] [out=<path>]
+//   tsume-batch [hash=<MB>] [nodes=<default budget>] [post=None|UpperBound|MinLength] [in=<path>] [out=<path>]
 //               [rulef=0|2] [threads=<N>] [clearlog=1|0] [cert=0|1] [certnodes=<extra nodes>] [certsteps=<builder
 //               steps>] [certoracle=<nodes per nm2 query>]
 //
@@ -183,13 +184,48 @@ void Thread::search() {
 //                (budget, 0 = unlimited), optional "rulef" (0 or 2: rule F2, futile interpositions are no replies),
 //                optional "cert", "certNodes", "certSteps", "certOracle" (override the batch arguments).
 // Output fields: "id", "verdict" ("mate" | "nomate" | "unknown" | "error"), "state" (root NodeState), "nodes",
-//                "rootOr", "mateLen" and "pv" (mate only), "gc"/"gcRep" (GC calls of the regular /
-//                repetition table), "clearMs" (TT clear before the question), "ms" (wall time, not deterministic),
-//                "error". With cert=1 (or "cert": true in the question): "cert" = {"kind", "built", "certificate",
-//                "positions", "choices", "bytes", "steps", "searchNodes", "maxDepth", "reason", "ms"} for mate / nomate
-//                answers.
+//                "rootOr", "pv" and "pvComplete" (mate only; the PV is replayed from the root and is complete when
+//                every move is legal and it ends in mate, under rule F2 when rulef=2), "mateLen" (mate with a complete
+//                PV only), "mateLenMinimal" (post=MinLength only: true when the shortening finished, i.e. no budget
+//                stop and no depth cutoff), "depthCutoff" (true when the search reached the depth limit 4000; that
+//                cutoff counts as a repetition, so a nomate answer becomes "unknown"), "gc"/"gcRep" (GC calls of the
+//                regular / repetition table), "clearMs" (TT clear before the question), "ms" (wall time, not
+//                deterministic), "error". With cert=1 (or "cert": true in the question): "cert" = {"kind", "built",
+//                "certificate", "positions", "choices", "bytes", "steps", "searchNodes", "maxDepth", "reason", "ms"}
+//                for mate / nomate answers.
 // ---------------------------------------------------------------------------
 namespace {
+/// 根 `root` から `pv` を並べて、どの手も合法で、詰み（rule_f2 なら無駄合だけの局面も詰み）で終わるか
+bool IsCompleteMatePv(const Position& root, const std::vector<Move>& pv, bool root_or, bool rule_f2) {
+  if (pv.empty() || pv.size() % 2 != (root_or ? 1U : 0U)) {
+    return false;
+  }
+  Position p;
+  StateInfo si0;
+  p.set(root.sfen(), &si0, Threads.main());
+  std::vector<StateInfo> st(pv.size());
+  for (std::size_t i = 0; i < pv.size(); ++i) {
+    bool found = false;
+    for (const auto& m : MoveList<LEGAL_ALL>(p)) {
+      if (m.move == pv[i]) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return false;
+    }
+    p.do_move(pv[i], st[i]);
+  }
+  if (!p.in_check()) {
+    return false;
+  }
+  if (MoveList<LEGAL_ALL>(p).size() == 0) {
+    return true;
+  }
+  return rule_f2 && komori::rule_f::IsFutileMated(p, 0);
+}
+
 std::string BatchStateName(komori::NodeState s) {
   switch (s) {
     case komori::NodeState::kProven:
@@ -422,7 +458,11 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     } else if (key == "nodes") {
       read_uint(val, default_nodes);
     } else if (key == "post") {
-      post = val;
+      // Full は MinLength の別名（以前の説明の名前）。ほかの名前は誤り（エンジンは知らない名前を None にしてしまう）
+      post = val == "Full" ? std::string("MinLength") : val;
+      if (post != "None" && post != "UpperBound" && post != "MinLength") {
+        bad_arg = true;
+      }
     } else if (key == "in") {
       in_path = val;
     } else if (key == "out") {
@@ -461,6 +501,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   Options["NodesLimit"] = std::string("0");
   Options["ExactNodesLimit"] = std::string("true");
   is_ready();
+  // eval_options.txt などが Threads を書き換えることがあるので、実際のスレッド数で決める
+  if (Threads.size() != threads) {
+    sync_cout << "info string error: tsume-batch asked for threads=" << threads << " but the engine has "
+              << Threads.size() << " threads after isready (eval_options.txt?)" << sync_endl;
+    return;
+  }
   // 1 スレッドなので、問いごとの表の消去は使い始めたエントリだけでよい（全体を消したのと同じ中身になる）
   // 使った分だけ消すログは 1 スレッド用（通常表のエントリを作る手に共通のロックが無い）
   g_searcher.SetUsedEntryLog(clear_log && threads == 1);
@@ -552,6 +598,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     g_cert_ms = 0;
 
     komori::g_move_overflow.store(false);
+    komori::g_depth_cutoff.store(false);
     Search::LimitsType limits;
     limits.mate = INT32_MAX;
     const auto t0 = std::chrono::steady_clock::now();
@@ -561,10 +608,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
 
     const auto state = g_search_result;
     const auto searched = Threads.nodes_searched() - g_cert_result.search_nodes;
+    const bool depth_cutoff = komori::g_depth_cutoff.load();
     std::string verdict = "unknown";
     if (state == komori::NodeState::kProven) {
       verdict = "mate";
-    } else if (state == komori::NodeState::kDisproven || state == komori::NodeState::kRepetition) {
+    } else if ((state == komori::NodeState::kDisproven || state == komori::NodeState::kRepetition) && !depth_cutoff) {
+      // 深さの打ち切りは千日手（不詰）として扱われるので、打ち切りがあった探索の不詰は信用しない
       verdict = "nomate";
     }
 
@@ -589,11 +638,23 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     }
     if (state == komori::NodeState::kProven) {
       const auto& best = g_searcher.BestMoves();
-      os << ",\"mateLen\":" << best.size() << ",\"pv\":[";
+      // 手順の復元は予算切れで途中で止まることがあるので、根から並べ直して詰みで終わるかを確かめる
+      const bool complete = IsCompleteMatePv(pos, best, root_or, rulef == 2);
+      if (complete) {
+        os << ",\"mateLen\":" << best.size();
+      }
+      os << ",\"pvComplete\":" << (complete ? "true" : "false") << ",\"pv\":[";
       for (std::size_t i = 0; i < best.size(); ++i) {
         os << (i ? "," : "") << "\"" << USI::move(best[i]) << "\"";
       }
       os << "]";
+      if (post == "MinLength") {
+        os << ",\"mateLenMinimal\":"
+           << (complete && g_searcher.MinLengthCertified() && !depth_cutoff ? "true" : "false");
+      }
+    }
+    if (depth_cutoff) {
+      os << ",\"depthCutoff\":true";
     }
     if (cert && !g_cert_result.kind.empty()) {
       const auto& c = g_cert_result;

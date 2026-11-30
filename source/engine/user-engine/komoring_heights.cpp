@@ -198,6 +198,10 @@ NodeState KomoringHeights::Search(const Position& n, bool is_root_or_node) {
 std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
   NodeState node_state = NodeState::kUnknown;
   auto len{kDepthMaxMateLen};
+  // TSUME fork: 最短手数を確かめ終えたか（MinLength で、予算切れでなく、短い詰みの不詰を示して終えたとき）
+  if (tl_thread_id == 0) {
+    min_length_certified_ = false;
+  }
 
   for (Depth i = 0; i < kDepthMax; ++i) {
     const auto result = SearchEntry(n, len);
@@ -211,7 +215,8 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
     if (tl_thread_id == 0) {
       score_ = score;
     }
-    auto info = CurrentInfo();
+    // TSUME fork: score_ などを読むので、スレッド 0 だけが作る（ほかのスレッドは使わない）
+    const auto info = tl_thread_id == 0 ? CurrentInfo() : UsiInfo{};
 
     if (result.Pn() == 0) {
       node_state = NodeState::kProven;
@@ -233,6 +238,9 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
       }
 
       if (result.Len().Len() <= 1) {
+        if (tl_thread_id == 0) {
+          min_length_certified_ = true;
+        }
         break;
       }
 
@@ -246,10 +254,18 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
       if (len != kDepthMaxMateLen) {
         len = len + 2;
         if (tl_thread_id == 0) {
-          best_moves_ = GetMatePath(n, len, true);
-          const auto final_result = SearchResult::MakeFinal<true>(n.OrHand(), len - 1, result.Amount());
-          pv_list_.Update(best_moves_[0], final_result, 0, best_moves_);
+          // TSUME fork: 手順の復元が途中で切れたら（空なら）、前の詰み手順を残す
+          auto path = GetMatePath(n, len, true);
+          if (!path.empty()) {
+            best_moves_ = std::move(path);
+            const auto final_result = SearchResult::MakeFinal<true>(n.OrHand(), len - 1, result.Amount());
+            pv_list_.Update(best_moves_[0], final_result, 0, best_moves_);
+          }
           score_ = old_score;
+        }
+        // 短い詰みが無いことを示して終えた（予算切れの break は上で抜けている）
+        if (tl_thread_id == 0) {
+          min_length_certified_ = result.Dn() == 0;
         }
       } else {
         node_state = result.GetNodeState();
@@ -268,6 +284,7 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
 
 SearchResult KomoringHeights::SearchEntry(Node& n, MateLen len) {
   SearchResult result{};
+  bool searched = false;
   PnDn thpn = (len == kDepthMaxMateLen) ? tl_thread_id : kInfinitePnDn;
   PnDn thdn = (len == kDepthMaxMateLen) ? tl_thread_id : kInfinitePnDn;
 
@@ -283,6 +300,7 @@ SearchResult KomoringHeights::SearchEntry(Node& n, MateLen len) {
     }
   }
   while (!monitor_.ShouldStop() && thpn <= kInfinitePnDn && thdn <= kInfinitePnDn) {
+    searched = true;
     if (n.GetDepth() == 0) {
       result = SearchImplForRoot(n, thpn, thdn, len);
     } else {
@@ -303,6 +321,11 @@ SearchResult KomoringHeights::SearchEntry(Node& n, MateLen len) {
     std::tie(thpn, thdn) = NextPnDnThresholds(result.Pn(), result.Dn(), thpn, thdn);
   }
 
+  if (!searched) {
+    // TSUME fork: 一度も探索する前に打ち切られたとき、result は初期値（pn=0 に見える）のままなので、偽の詰みを
+    // 置換表に書いたり返したりしないよう、展開を終えた局面の今の値にする
+    result = expansion_list_[tl_thread_id].Current().CurrentResult(n);
+  }
   auto query = tt_.BuildQuery(n);
   query.SetResult(result);
   expansion_list_[tl_thread_id].Pop();
@@ -386,6 +409,9 @@ SearchResult KomoringHeights::SearchImpl(Node& n, PnDn thpn, PnDn thdn, MateLen 
   }
 
   if (n.GetDepth() >= kDepthMax) {
+    // TSUME fork: 深さの打ち切りは千日手扱い（不詰）になり、本当の不詰と区別できない。印を付け、まとめ流しは
+    // 不詰を unknown にする
+    g_depth_cutoff.store(true, std::memory_order_relaxed);
     return SearchResult::MakeRepetition(n.OrHand(), len, 1, 0);
   }
 

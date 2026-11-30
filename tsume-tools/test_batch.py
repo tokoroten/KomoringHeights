@@ -20,6 +20,8 @@ Checks
      (a promoting capture outside the promotion zone) keeps its 2-ply mate.
   8. threads=2: no verdict contradicts 1 thread; certificates are refused.
   9. Bad arguments stop the batch with a message; bad lines (escape, board, number overflow, rulef) answer "error".
+ 10. Small budgets (1..200 nodes) never answer against the full search, and every mate PV is complete (replayed
+     from the root to a mate). post=Full is accepted as MinLength; mateLenMinimal is reported with MinLength.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -161,14 +163,22 @@ def main():
     f2qs = [{'id': 'review-promote', 'sfen': '9/9/5B1G1/8p/6R1k/9/6G2/9/9 w g 1', 'nodes': 1000000},
             {'id': 'gold-knight', 'sfen': '9/9/9/9/9/8R/9/9/6G1k w gn 1', 'nodes': 1000000}]
     f2qs += [q for q in qs if q['id'] != 'kh2-7g7i']
-    r0 = run_batch(binary, [json.dumps(q) for q in f2qs], hash_mb, 'post=MinLength rulef=0')
+    # post=Full is the old name of MinLength
+    r0 = run_batch(binary, [json.dumps(q) for q in f2qs], hash_mb, 'post=Full rulef=0')
     r2 = run_batch(binary, [json.dumps(q) for q in f2qs], hash_mb, 'post=MinLength rulef=2')
+    # lengths are compared only when both shortenings finished (mateLenMinimal); a budget stop leaves an upper bound
+    both = lambda a, b: a.get('mateLenMinimal') and b.get('mateLenMinimal')
     bad = [(a['id'], a['verdict'], b['verdict'], a.get('mateLen'), b.get('mateLen')) for a, b in zip(r0, r2)
-           if a['verdict'] != b['verdict'] or (a['verdict'] == 'mate' and b['mateLen'] > a['mateLen'])]
+           if (a['verdict'] in ('mate', 'nomate') and b['verdict'] in ('mate', 'nomate') and a['verdict'] != b['verdict'])
+           or (a['verdict'] == 'mate' and b['verdict'] == 'mate' and both(a, b) and b['mateLen'] > a['mateLen'])]
+    uncert = [a['id'] for a in r0 + r2 if a['verdict'] == 'mate' and not a.get('mateLenMinimal')]
+    incomplete = [a['id'] for a in r0 + r2 if a['verdict'] == 'mate' and not a.get('pvComplete')]
+    has_flag = all('mateLenMinimal' in a for a in r0 if a['verdict'] == 'mate')
     rp = next(b for b in r2 if b['id'] == 'review-promote')
-    ok = not bad and rp['verdict'] == 'mate' and rp['mateLen'] == 2
-    print(f'7. rulef=2: {len(f2qs)} questions, mismatches {bad}, review counterexample {rp["verdict"]} '
-          f'{rp.get("mateLen")} {rp.get("pv")}', 'ok' if ok else 'FAIL')
+    ok = not bad and not incomplete and has_flag and rp['verdict'] == 'mate' and rp['mateLen'] == 2 and         rp['mateLenMinimal']
+    print(f'7. rulef=2: {len(f2qs)} questions, mismatches {bad}, incomplete PVs {incomplete}, lengths not certified '
+          f'(budget) {uncert}, review counterexample {rp["verdict"]} {rp.get("mateLen")} {rp.get("pv")}',
+          'ok' if ok else 'FAIL')
     fails += not ok
     # 8. threads=2: no verdict against 1 thread; certificates refused
     rt = run_batch(binary, [json.dumps({**q, 'cert': True}) for q in qs], hash_mb, 'threads=2')
@@ -195,6 +205,27 @@ def main():
     print(f'9. input errors: arguments {arg_ok}, lines {[(r["id"], r.get("error", r["verdict"])) for r in re_]}',
           'ok' if ok else 'FAIL')
     fails += not ok
+    # 10. small budgets: a search stopped early never answers against the full search (a stop before the first
+    #     result used to leave a default result that looked like a proof), and every mate has a complete PV
+    full_by = {r['id']: r for r in out1}
+    small_qs = [{**q, 'id': f'{q["id"]}@{b}', 'nodes': b} for q in qs for b in (1, 2, 3, 5, 8, 13, 40, 200)]
+    small_qs += [{'id': f'rook@{b}', 'sfen': '8k/9/8R/9/9/9/9/9/K8 w - 1', 'nodes': b} for b in (1, 2, 3)]
+    rs = run_batch(binary, [json.dumps(q) for q in small_qs], hash_mb, 'post=MinLength')
+    wrong = []
+    for r in rs:
+        base = r['id'].split('@')[0]
+        ref = full_by.get(base, {'verdict': 'nomate'})  # rook: the defender escapes
+        if r['verdict'] in ('mate', 'nomate') and ref['verdict'] in ('mate', 'nomate') and r['verdict'] != ref['verdict']:
+            wrong.append((r['id'], r['verdict'], ref['verdict']))
+        if r['verdict'] == 'mate' and not r.get('pvComplete'):
+            wrong.append((r['id'], 'incomplete pv'))
+    ok = not wrong
+    print(f'10. small budgets: {len(rs)} answers, wrong {wrong}', 'ok' if ok else 'FAIL')
+    fails += not ok
+    # 1b. every mate of check 1 has a complete PV and mateLen
+    bad_pv = [r['id'] for r in out1 if r['verdict'] == 'mate' and not (r.get('pvComplete') and 'mateLen' in r)]
+    print(f'1b. complete PVs in check 1: missing {bad_pv}', 'ok' if not bad_pv else 'FAIL')
+    fails += bool(bad_pv)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)
 

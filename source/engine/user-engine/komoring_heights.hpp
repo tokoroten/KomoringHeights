@@ -4,6 +4,7 @@
 #ifndef KOMORI_KOMORING_HEIGHTS_HPP_
 #define KOMORI_KOMORING_HEIGHTS_HPP_
 
+#include <atomic>
 #include <vector>
 
 #include "certificate.hpp"
@@ -17,6 +18,9 @@
 #include "usi_info.hpp"
 
 namespace komori {
+/// TSUME fork: 探索が深さ kDepthMax で打ち切ったか（打ち切りは千日手と同じ不詰の扱いになる）。探索の前に false に戻す
+inline std::atomic<bool> g_depth_cutoff{false};
+
 /**
  * @brief 詰将棋探索の本体
  */
@@ -54,6 +58,8 @@ class KomoringHeights {
    * @return 詰み手順
    */
   const std::vector<Move>& BestMoves() const { return best_moves_; }
+  /// TSUME fork: 直前の探索が最短手数を確かめ終えたか（PostSearchLevel=MinLength で、予算切れでないとき）
+  bool MinLengthCertified() const { return min_length_certified_; }
 
   /**
    * @brief Search() の準備を行う。探索開始直前に main_thread から呼び出すこと。
@@ -184,10 +190,11 @@ class KomoringHeights {
    */
   void Print(const Node& n);
 
-  tt::TranspositionTable tt_;     ///< 置換表
-  std::uint64_t tt_rule_tag_{0};  ///< 置換表の中身を作った規則の印（RuleF2）。変わったら表を消す
-  EngineOption option_;           ///< エンジンオプション
-  bool pv_search_{false};         ///< 現在PV探索中かどうか
+  tt::TranspositionTable tt_;         ///< 置換表
+  bool min_length_certified_{false};  ///< TSUME fork: MinLengthCertified() の値
+  std::uint64_t tt_rule_tag_{0};      ///< 置換表の中身を作った規則の印（RuleF2）。変わったら表を消す
+  EngineOption option_;               ///< エンジンオプション
+  bool pv_search_{false};             ///< 現在PV探索中かどうか
 
   SearchMonitor monitor_;  ///< 探索モニター
 
