@@ -12,7 +12,7 @@ using komori::tt::UsedIndexLog;
 
 TEST(UsedIndexLogTest, OverflowUntilReset) {
   UsedIndexLog log;
-  log.SetLimit(2);
+  log.SetLimit(2, 16);
   EXPECT_FALSE(log.Usable());
   log.Add(3);
   EXPECT_TRUE(log.Indices().empty());
@@ -30,9 +30,33 @@ TEST(UsedIndexLogTest, OverflowUntilReset) {
   EXPECT_TRUE(log.Indices().empty());
 }
 
+TEST(UsedIndexLogTest, TableTooLargeForIndices) {
+  // 添字は 32 ビットで覚えるので、2^32 を超える表では使わない（常に表全体を走査する）
+  UsedIndexLog log;
+  log.SetLimit(10, (std::size_t{1} << 32) + 1);
+  log.Reset();
+  EXPECT_FALSE(log.Usable());
+  log.Add(1);
+  EXPECT_TRUE(log.Indices().empty());
+  log.Reset();
+  EXPECT_FALSE(log.Usable());
+}
+
+TEST(UsedIndexLogTest, IndexOutOfRange) {
+  // 32 ビットに入らない添字が来たら、切り詰めずにあふれとする
+  UsedIndexLog log;
+  log.SetLimit(10, std::size_t{1} << 32);
+  log.Reset();
+  log.Add(3);
+  EXPECT_TRUE(log.Usable());
+  log.Add(std::size_t{1} << 32);
+  EXPECT_FALSE(log.Usable());
+  EXPECT_TRUE(log.Indices().empty());
+}
+
 TEST(UsedIndexLogTest, Overflow) {
   UsedIndexLog log;
-  log.SetLimit(10);
+  log.SetLimit(10, 80);
   log.Reset();
   log.Add(1);
   log.Overflow();
@@ -123,4 +147,47 @@ TEST(RepetitionTableUsedEntryLogTest, ClearInsertedKeys) {
   for (Key key = 1; key <= 400; ++key) {
     EXPECT_FALSE(rep_table.Contains(key * 0x0123'4567'89ab'cdefULL, MateLen{33}));
   }
+}
+
+TEST(RepetitionTableUsedEntryLogTest, ClearAfterGarbageCollection) {
+  // 1000 要素の表は 50 個ごとに世代が進み、6 世代目（300 個目）で GC（古いエントリの削除とコンパクション）が走る
+  RepetitionTable rep_table{1000};
+  const auto key_of = [](Key key) { return key * 0x0123'4567'89ab'cdefULL; };
+  for (Key key = 1; key <= 400; ++key) {
+    rep_table.Insert(key_of(key), 3, MateLen{33});
+  }
+  // GC が走ったので、最初のほうのエントリは消えている
+  EXPECT_FALSE(rep_table.Contains(key_of(1), MateLen{33}));
+  EXPECT_TRUE(rep_table.Contains(key_of(400), MateLen{33}));
+  rep_table.Clear();
+  for (Key key = 1; key <= 400; ++key) {
+    EXPECT_FALSE(rep_table.Contains(key_of(key), MateLen{33}));
+  }
+
+  // 全体の消去のあとは、また使った要素だけで消せる
+  for (Key key = 1; key <= 50; ++key) {
+    rep_table.Insert(key_of(key + 1000), 3, MateLen{33});
+  }
+  rep_table.Clear();
+  for (Key key = 1; key <= 50; ++key) {
+    EXPECT_FALSE(rep_table.Contains(key_of(key + 1000), MateLen{33}));
+  }
+}
+
+TEST(RegularTableUsedEntryLogTest, ClearAfterGarbageCollection) {
+  RegularTable tt;
+  tt.Resize(800);
+  tt.SetUsedEntryLog(true);
+  tt.Clear();
+
+  for (Key key = 0; key < 50; ++key) {
+    CreateEntry(tt, key * 0x0123'4567'89ab'cdefULL);
+  }
+  // GC はエントリを消して詰めるので、次の消去は表全体を走査する。どちらでも表は空になる
+  tt.CollectGarbage(0.5);
+  for (Key key = 50; key < 60; ++key) {
+    CreateEntry(tt, key * 0x0123'4567'89ab'cdefULL);
+  }
+  tt.Clear();
+  EXPECT_TRUE(AllNull(tt));
 }

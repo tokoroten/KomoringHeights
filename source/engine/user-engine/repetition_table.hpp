@@ -96,7 +96,7 @@ class RepetitionTable {
       entries_per_generation_ = std::max<std::size_t>(table_size / kGenerationPerTableSize, 1);
       hash_table_.resize(table_size);
       hash_table_.shrink_to_fit();
-      used_log_.SetLimit(table_size / 8);
+      used_log_.SetLimit(table_size / 8, table_size);
       Clear();
     }
   }

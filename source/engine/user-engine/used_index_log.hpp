@@ -24,9 +24,13 @@ class UsedIndexLog {
     overflow_ = true;
     indices_.clear();
   }
-  /// 覚える数の上限を設定し、次の消去を表全体の走査にする
-  void SetLimit(std::size_t limit) {
-    limit_ = limit;
+  /**
+   * @brief 覚える数の上限を設定し、次の消去を表全体の走査にする
+   * @param limit      覚える数の上限
+   * @param table_size 表の要素数。添字を 32 ビットで覚えるので、2^32 を超える表では使わない（常に全体を走査する）
+   */
+  void SetLimit(std::size_t limit, std::size_t table_size) {
+    limit_ = static_cast<std::uint64_t>(table_size) > kMaxTableSize ? 0 : limit;
     indices_.reserve(std::min<std::size_t>(limit_, 4096));
     Overflow();
   }
@@ -35,7 +39,7 @@ class UsedIndexLog {
     if (overflow_) {
       return;
     }
-    if (indices_.size() >= limit_) {
+    if (indices_.size() >= limit_ || static_cast<std::uint64_t>(idx) >= kMaxTableSize) {
       Overflow();
       return;
     }
@@ -48,10 +52,13 @@ class UsedIndexLog {
   /// 消去が終わったので、覚えた添字を捨てて記録をやり直す
   void Reset() noexcept {
     indices_.clear();
-    overflow_ = false;
+    overflow_ = (limit_ == 0);
   }
 
  private:
+  /// 添字を 32 ビットで覚えられる表の大きさの上限
+  static constexpr std::uint64_t kMaxTableSize = std::uint64_t{1} << 32;
+
   std::vector<std::uint32_t> indices_;  ///< 使い始めた要素の添字
   std::size_t limit_{0};                ///< 覚える数の上限
   bool overflow_{true};                 ///< 上限を超えたか、要素を動かしたか

@@ -169,7 +169,7 @@ class RegularTable {
 
     entries_.resize(num_entries);
     entries_.shrink_to_fit();
-    used_log_.SetLimit(entries_.size() / 8);
+    used_log_.SetLimit(entries_.size() / 8, entries_.size());
 
     Clear();
   }
