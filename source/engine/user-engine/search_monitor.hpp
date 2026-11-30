@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 
 #include "../../thread.h"
 #include "circular_array.hpp"
@@ -134,6 +135,11 @@ class SearchMonitor {
       return stop || Threads.stop;
     } else if (stop) {
       // tick 状態に関係なく stop_ なら終了。
+      return true;
+    } else if (move_limit_ != std::numeric_limits<std::uint64_t>::max() && MoveCount() >= move_limit_) {
+      // 探索局面数の上限は tick を待たずに毎回確かめる。上限ちょうどで止めるため。
+      // 上限がないとき（NodesLimit=0）は確かめない。
+      stop_.store(true, std::memory_order_release);
       return true;
     } else if (!stop_check_.Tick()) {
       return false;
