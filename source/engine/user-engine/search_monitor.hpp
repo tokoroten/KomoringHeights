@@ -137,8 +137,9 @@ class SearchMonitor {
       // tick 状態に関係なく stop_ なら終了。
       return true;
     } else if (move_limit_ != std::numeric_limits<std::uint64_t>::max() && MoveCount() >= move_limit_) {
-      // 探索局面数の上限は tick を待たずに毎回確かめる。上限ちょうどで止めるため。
-      // 上限がないとき（NodesLimit=0）は確かめない。
+      // 探索局面数の上限は tick を待たずに毎回確かめる。止まる局面数を機械の速さによらず決めるため
+      // （呼び出しの間に数えた局面の分だけ、上限を少し超えて止まる）。上限がないとき（NodesLimit=0）は確かめない。
+      // MoveCount() は全スレッドの局面数の合計なので、スレッドが多いと 1 回の確認が重くなる。
       stop_.store(true, std::memory_order_release);
       return true;
     } else if (!stop_check_.Tick()) {
@@ -172,13 +173,13 @@ class SearchMonitor {
 
   CircularArray<std::chrono::steady_clock::time_point, kHistLen> tp_hist_;  ///< mc_hist_ を観測した時刻
   CircularArray<std::uint64_t, kHistLen> mc_hist_;                          ///< 各時点での探索局面数
-  std::size_t hist_idx_;  ///< `tp_hist_` と `mc_hist_` の現在の添字
+  std::size_t hist_idx_;                                                    ///< `tp_hist_` と `mc_hist_` の現在の添字
 
   std::uint64_t move_limit_;               ///< 探索局面数の上限
   TimePoint time_limit_;                   ///< 探索の時間制限[ms]
   std::uint64_t hashfull_check_interval_;  ///< 置換表使用率をチェックする周期[探索局面数]
   std::uint32_t hashfull_check_skip_;      ///< next_hashfull_check_ のチェックをスキップする回数
-  std::uint64_t next_hashfull_check_;  ///< 次に置換表使用率をチェックするタイミング[探索局面数]
+  std::uint64_t next_hashfull_check_;      ///< 次に置換表使用率をチェックするタイミング[探索局面数]
 
   PeriodicAlarm print_alarm_;  ///< PV出力用のタイマー
   PeriodicAlarm stop_check_;   ///< 探索停止判断用のタイマー
