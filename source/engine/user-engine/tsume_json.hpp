@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -163,7 +164,22 @@ inline std::optional<std::string> DecodeString(const std::string& raw) {
         if (i + 4 >= raw.size()) {
           return std::nullopt;
         }
-        const auto code = std::stoul(raw.substr(i + 1, 4), nullptr, 16);
+        unsigned long code = 0;
+        for (std::size_t k = i + 1; k <= i + 4; ++k) {
+          const char h = raw[k];
+          int d = -1;
+          if (h >= '0' && h <= '9') {
+            d = h - '0';
+          } else if (h >= 'a' && h <= 'f') {
+            d = h - 'a' + 10;
+          } else if (h >= 'A' && h <= 'F') {
+            d = h - 'A' + 10;
+          }
+          if (d < 0) {
+            return std::nullopt;
+          }
+          code = code * 16 + static_cast<unsigned long>(d);
+        }
         if (code >= 0x80) {
           return std::nullopt;
         }
@@ -187,7 +203,11 @@ inline std::optional<std::uint64_t> DecodeUint(const std::string& raw) {
     if (c < '0' || c > '9') {
       return std::nullopt;
     }
-    v = v * 10 + static_cast<std::uint64_t>(c - '0');
+    const auto d = static_cast<std::uint64_t>(c - '0');
+    if (v > (std::numeric_limits<std::uint64_t>::max() - d) / 10) {
+      return std::nullopt;  // 桁あふれ
+    }
+    v = v * 10 + d;
   }
   return v;
 }

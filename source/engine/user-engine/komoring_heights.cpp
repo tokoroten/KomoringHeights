@@ -116,11 +116,20 @@ std::pair<Move, MateLen> LookUpMaxDisprovenAndNode(tt::TranspositionTable& tt, N
 
   return {best_move, best_proven_len};
 }
+/// 探索結果を変える規則の印（置換表ファイルの印と、規則が変わったときの表の消去に使う）
+std::uint64_t RuleTag(const EngineOption& option) {
+  return option.rule_f2 ? 2 : 0;
+}
 }  // namespace
 
 void KomoringHeights::Init(const EngineOption& option, std::uint32_t num_threads) {
   option_ = option;
   tt_.Resize(option_.hash_mb);
+  if (tt_rule_tag_ != RuleTag(option_)) {
+    // 無駄合の扱いが変わると、以前の探索結果は使えない
+    tt_.Clear();
+    tt_rule_tag_ = RuleTag(option_);
+  }
   expansion_list_.resize(num_threads);
   expansion_list_.shrink_to_fit();
 
@@ -130,7 +139,11 @@ void KomoringHeights::Init(const EngineOption& option, std::uint32_t num_threads
     std::ifstream ifs(tt_read_path, std::ios::binary);
     if (ifs) {
       sync_cout << "info string load_path: " << tt_read_path << sync_endl;
-      tt_.Load(ifs);
+      if (!tt_.Load(ifs, RuleTag(option_))) {
+        // 印の無い古い形式か、無駄合の扱い（RuleF2）が違う表は使わない（手数の上限のところで結果が誤りになりうる）
+        sync_cout << "info string error: ignored " << tt_read_path << " (old format or saved with another RuleF2)"
+                  << sync_endl;
+      }
     }
   }
 #endif  // defined(USE_TT_SAVE_AND_LOAD)
@@ -167,7 +180,7 @@ NodeState KomoringHeights::Search(const Position& n, bool is_root_or_node) {
     std::ofstream ofs(tt_write_path, std::ios::binary);
     if (ofs) {
       sync_cout << "info string save_path: " << tt_write_path << sync_endl;
-      tt_.Save(ofs);
+      tt_.Save(ofs, RuleTag(option_));
     }
   }
 #endif  // defined(USE_TT_SAVE_AND_LOAD)

@@ -184,9 +184,10 @@ class KomoringHeights {
    */
   void Print(const Node& n);
 
-  tt::TranspositionTable tt_;  ///< 置換表
-  EngineOption option_;        ///< エンジンオプション
-  bool pv_search_{false};      ///< 現在PV探索中かどうか
+  tt::TranspositionTable tt_;     ///< 置換表
+  std::uint64_t tt_rule_tag_{0};  ///< 置換表の中身を作った規則の印（RuleF2）。変わったら表を消す
+  EngineOption option_;           ///< エンジンオプション
+  bool pv_search_{false};         ///< 現在PV探索中かどうか
 
   SearchMonitor monitor_;  ///< 探索モニター
 

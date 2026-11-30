@@ -7,9 +7,9 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <iostream>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <optional>
 #include <sstream>
 #include <unordered_map>
@@ -386,17 +386,18 @@ class NoMateBuilder {
   std::uint64_t oracle_unknown_{0};
 };
 
-/// 閉集合（nm2）を探す（深さ優先で見つからなかったときの二の手）。攻め方の局面のグラフを幅優先で広げ、各王手には応手を 1 つ選ぶ（安全ゲームの
+/// 閉集合（nm2）を探す（深さ優先で見つからなかったときの二の手）。攻め方の局面のグラフを幅優先で広げ、各王手には応手を
+/// 1 つ選ぶ（安全ゲームの
 /// 最大不動点）。王手のどの応手も詰み（応手が無い、置換表に詰みの証明がある、悪い局面へ行く）になった
 /// 局面は悪い局面とし、それを選んでいた親の王手は応手を選び直す。残った局面が閉集合。
 /// 置換表は応手の順を決めるヒントにだけ使う（検査器はそれを信じない）。
 class NoMateBfsBuilder {
  public:
   NoMateBfsBuilder(tt::TranspositionTable& tt,
-                Color attacker,
-                std::uint64_t step_limit,
-                std::uint64_t position_limit,
-                std::function<NodeState(Position&)> oracle)
+                   Color attacker,
+                   std::uint64_t step_limit,
+                   std::uint64_t position_limit,
+                   std::function<NodeState(Position&)> oracle)
       : tt_{tt},
         attacker_{attacker},
         step_limit_{step_limit},
@@ -429,9 +430,10 @@ class NoMateBfsBuilder {
         edges += x.edges.size();
       }
       std::cerr << "nm2 debug: nodes " << nodes_.size() << " expanded " << expanded << " bad " << bad << " edges "
-                << edges << " steps " << steps_ << " queue " << queue_.size() - head_ << " taken(existing,nocheck,tt,capture,other) " << hint_hist_[0] << ","
-                << hint_hist_[1] << "," << hint_hist_[2] << "," << hint_hist_[3] << "," << hint_hist_[4] << " oracle "
-                << oracle_calls_ << "/" << oracle_hits_ << " unknown " << oracle_unknown_ << std::endl;
+                << edges << " steps " << steps_ << " queue " << queue_.size() - head_
+                << " taken(existing,nocheck,tt,capture,other) " << hint_hist_[0] << "," << hint_hist_[1] << ","
+                << hint_hist_[2] << "," << hint_hist_[3] << "," << hint_hist_[4] << " oracle " << oracle_calls_ << "/"
+                << oracle_hits_ << " unknown " << oracle_unknown_ << std::endl;
     }
     if (aborted_) {
       out.reason = abort_reason_;
@@ -457,7 +459,7 @@ class NoMateBfsBuilder {
   };
   struct ANode {
     std::string sfen;
-    std::vector<Edge> edges;  ///< 王手ごと（USI 順）
+    std::vector<Edge> edges;                                     ///< 王手ごと（USI 順）
     std::vector<std::pair<std::uint32_t, std::uint32_t>> preds;  ///< この局面を選んでいる (親, 王手)
     bool expanded{false};
     bool bad{false};
@@ -748,7 +750,6 @@ class NoMateBfsBuilder {
   std::function<bool()> oracle_exhausted_;
 };
 
-
 /// 詰みの証明（m1）を探す。攻め方の局面では置換表の詰みの長さの短い王手から、防御局面では全部の応手。
 /// 置換表に詰みの印が無い攻め方の局面は、KomoringHeights で探索し直す（`research`）。
 class MateBuilder {
@@ -927,11 +928,13 @@ CertificateResult KomoringHeights::BuildCertificate(const Position& root,
   Node node{pos, is_root_or_node};
 
   if (state == NodeState::kProven) {
-    // 補いの探索のために、探索局面数の上限をこの組み立て用に張り直す
-    monitor_.NewSearch(tt_.Capacity(), std::numeric_limits<std::uint64_t>::max(),
-                       node_budget == 0 ? std::numeric_limits<std::uint64_t>::max() : node_budget,
-                       option_.exact_nodes_limit);
+    // 補いの探索のために、探索局面数の上限をこの組み立て用に張り直す。node_budget は本探索に足す分（nm2 と同じ）
     const auto nodes_before = monitor_.MoveCount();
+    const auto max_nodes = std::numeric_limits<std::uint64_t>::max();
+    monitor_.NewSearch(
+        tt_.Capacity(), max_nodes,
+        node_budget == 0 || node_budget > max_nodes - nodes_before ? max_nodes : nodes_before + node_budget,
+        option_.exact_nodes_limit);
     MateBuilder builder{tt_, step_limit, [this](Node& n) {
                           const auto len = kDepthMaxMateLen - n.GetDepth();
                           expansion_list_[tl_thread_id].Emplace(tt_, n, len, true, BitSet64::Full(), 1);
@@ -947,8 +950,9 @@ CertificateResult KomoringHeights::BuildCertificate(const Position& root,
   } else if (state == NodeState::kDisproven || state == NodeState::kRepetition) {
     const auto nodes_before = monitor_.MoveCount();
     const auto oracle_nodes = oracle_budget;
-    const auto total_limit =
-        node_budget == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes_before + node_budget;
+    const auto total_limit = node_budget == 0 || node_budget > std::numeric_limits<std::uint64_t>::max() - nodes_before
+                                 ? std::numeric_limits<std::uint64_t>::max()
+                                 : nodes_before + node_budget;
     monitor_.NewSearch(tt_.Capacity(), std::numeric_limits<std::uint64_t>::max(), total_limit,
                        option_.exact_nodes_limit);
     std::uint64_t phase_limit = total_limit;
@@ -1132,7 +1136,8 @@ std::string DescribeCertificate(const std::string& sfen, const std::string& cert
     std::unordered_map<std::string, std::uint32_t> closed;
     std::unordered_set<std::string> open;
     std::function<std::optional<std::uint32_t>(Position&, int)> attack;
-    std::function<std::optional<std::uint32_t>(Position&, int)> defense = [&](Position& pos, int depth) -> std::optional<std::uint32_t> {
+    std::function<std::optional<std::uint32_t>(Position&, int)> defense =
+        [&](Position& pos, int depth) -> std::optional<std::uint32_t> {
       const auto replies = OrderedLegal(pos);
       if (replies.empty()) {
         return pos.in_check() ? std::optional<std::uint32_t>{0} : std::nullopt;

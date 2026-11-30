@@ -180,20 +180,43 @@ class TranspositionTableImpl {
 
   /**
    * @brief 置換表の中身をバイナリ出力ストリーム `os` へ出力する
-   * @param os バイナリ出力ストリーム
+   * @param os       バイナリ出力ストリーム
+   * @param rule_tag 探索の規則の印（`Load()` で同じ印のときだけ読む）
    * @return `os`
+   *
+   * 先頭に形式の印 `kSaveMagic` と探索の規則の印 `rule_tag`（無駄合の扱いなど、結果を変える設定）を書く。
    *
    * 千日手テーブルについては書き出しを行わない。なぜなら、探索開始局面が同一でなければ再利用しづらい情報であり、
    * 多くの詰将棋では千日手テーブルなしでもそれほど時間がかからず詰み手順を復元できるためである。
    */
-  std::ostream& Save(std::ostream& os) { return regular_table_.Save(os); }
+  std::ostream& Save(std::ostream& os, std::uint64_t rule_tag) {
+    os.write(reinterpret_cast<const char*>(&kSaveMagic), sizeof(kSaveMagic));
+    os.write(reinterpret_cast<const char*>(&rule_tag), sizeof(rule_tag));
+    return regular_table_.Save(os);
+  }
 
   /**
    * @brief バイナリ入力ストリーム `in` から置換表エントリを読み込む。
-   * @param is バイナリ入力ストリーム
-   * @return `is`
+   * @param is       バイナリ入力ストリーム
+   * @param rule_tag 今の探索の規則の印。`Save()` に渡したものと同じでなければ読まない
+   * @return 読み込んだら true。形式の印が無いか違うとき、規則の印が違うときは何もせず false
+   *
+   * 規則が違う表の詰み・不詰は、今の規則では手数の上限のところで誤りになりうるので使わない。
    */
-  std::istream& Load(std::istream& is) { return regular_table_.Load(is); }
+  bool Load(std::istream& is, std::uint64_t rule_tag) {
+    std::uint64_t magic{};
+    std::uint64_t saved_tag{};
+    is.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+    is.read(reinterpret_cast<char*>(&saved_tag), sizeof(saved_tag));
+    if (!is || magic != kSaveMagic || saved_tag != rule_tag) {
+      return false;
+    }
+    regular_table_.Load(is);
+    return true;
+  }
+
+  /// 置換表ファイルの先頭に書く印（形式の版を含む）。印の無い古い形式のファイルは読まない
+  static constexpr std::uint64_t kSaveMagic = 0x3256'5454'4B48'4B4FULL;
 
   /**
    * @brief  置換表に保存可能な要素数の概算値を取得する。

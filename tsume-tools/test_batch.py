@@ -14,6 +14,12 @@ Checks
   5. With cert=1 every mate / nomate answer of tests/cases.jsonl has a certificate (m1 / nm2) that this engine's
      own replay (tsume-describe, the rules of TSUME's verify_certificate) accepts. TSUME's checker itself is run
      outside this test (cert-emit verify, docs/tsume/README.md).
+  6. clearlog=1 (clear only the entries used since the last question) gives the same answers as clearlog=0, at
+     2 MB and at most 200,000 nodes a question, so that GC runs (the log overflows) inside the batch.
+  7. rulef=2: verdicts equal rulef=0 and mate lengths are never longer (MinLength); the review's counterexample
+     (a promoting capture outside the promotion zone) keeps its 2-ply mate.
+  8. threads=2: no verdict contradicts 1 thread; certificates are refused.
+  9. Bad arguments stop the batch with a message; bad lines (escape, board, number overflow, rulef) answer "error".
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -25,18 +31,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = 0x08000000 | 0x00004000 if os.name == 'nt' else 0
 
 
-def run_batch(binary, lines, hash_mb):
+def run_batch(binary, lines, hash_mb, extra='', expect=None):
+    command = f'tsume-batch hash={hash_mb} {extra}'.strip()
     if binary.startswith('docker:'):
-        cmd = ['docker', 'run', '--rm', '-i', '--cpus', '1', '-v', 'E:/GitHub/KomoringHeights:/src', 'kh-build:jammy',
-               binary[7:], f'tsume-batch hash={hash_mb}', ',', 'quit']
+        cmd = ['docker', 'run', '--rm', '-i', '--cpus', '2', '-v', 'E:/GitHub/KomoringHeights:/src', 'kh-build:jammy',
+               binary[7:], command, ',', 'quit']
     else:
-        cmd = [binary, f'tsume-batch hash={hash_mb}', ',', 'quit']
+        cmd = [binary, command, ',', 'quit']
     p = subprocess.run(cmd, input=''.join(x + '\n' for x in lines) + 'end\n', capture_output=True,
                        text=True, creationflags=FLAGS, env={**os.environ, 'MSYS_NO_PATHCONV': '1'})
     out = []
     for line in p.stdout.splitlines():
         if line.startswith('{'):
             out.append(json.loads(line))
+    if expect is not None:
+        return out, p.stdout
     if len(out) != len(lines):
         print(p.stdout[-2000:], p.stderr[-2000:])
         raise SystemExit(f'expected {len(lines)} answers, got {len(out)}')
@@ -52,6 +61,11 @@ def run_lines(binary, command, text):
     p = subprocess.run(cmd, input=text, capture_output=True, text=True, creationflags=FLAGS,
                        env={**os.environ, 'MSYS_NO_PATHCONV': '1'})
     return p.stdout.splitlines()
+
+
+def out1_sorted(out, qs):
+    by = {r['id']: r for r in out}
+    return [by[q['id']] for q in qs]
 
 
 def main():
@@ -105,7 +119,7 @@ def main():
         f2 += not ok
     fails += f2
     # 3. order independence
-    strip = lambda r: {k: v for k, v in r.items() if k != 'ms'}
+    strip = lambda r: {k: v for k, v in r.items() if k not in ('ms', 'clearMs')}
     a = sorted(json.dumps(strip(r), sort_keys=True) for r in out1)
     b = sorted(json.dumps(strip(r), sort_keys=True) for r in out2)
     print('3. reversed order gives the same answers:', 'ok' if a == b else 'FAIL')
@@ -129,6 +143,57 @@ def main():
     ok = len(built) == len(qs) and accepted == len(built) and kinds_ok and same_answers
     print(f'5. certificates: built {len(built)}/{len(qs)}, accepted by replay {accepted}, kinds match {kinds_ok}, '
           f'search nodes unchanged {same_answers}', 'ok' if ok else 'FAIL')
+    fails += not ok
+    # 6. used-entry clear: clearlog=1 gives the same answers as clearing the whole table, with GC (overflow) inside
+    # 2 MB with at most 200,000 nodes a question: the table fills, so GC runs (and the log overflows) about 10 times
+    small = 2
+    capped = [json.dumps({**q, 'nodes': min(q['nodes'] or 200000, 200000)}) for q in qs]
+    full = run_batch(binary, capped, small, 'clearlog=0')
+    logd = run_batch(binary, capped, small, 'clearlog=1')
+    same = [json.dumps(strip(x), sort_keys=True) for x in full] == [json.dumps(strip(x), sort_keys=True) for x in logd]
+    gcs = sum(x['gc'] for x in logd)
+    ok = same and gcs > 0
+    print(f'6. clearlog=1 equals clearlog=0 at {small} MB: {same}, GC runs {gcs}, repetition GC runs '
+          f'{sum(x["gcRep"] for x in logd)}', 'ok' if ok else 'FAIL')
+    fails += not ok
+    # 7. rule F2: verdicts equal rulef=0, lengths never longer; review counterexample (a promoting capture outside the
+    #    promotion zone must not make the drop futile) keeps its 2-ply mate
+    f2qs = [{'id': 'review-promote', 'sfen': '9/9/5B1G1/8p/6R1k/9/6G2/9/9 w g 1', 'nodes': 1000000},
+            {'id': 'gold-knight', 'sfen': '9/9/9/9/9/8R/9/9/6G1k w gn 1', 'nodes': 1000000}]
+    f2qs += [q for q in qs if q['id'] != 'kh2-7g7i']
+    r0 = run_batch(binary, [json.dumps(q) for q in f2qs], hash_mb, 'post=MinLength rulef=0')
+    r2 = run_batch(binary, [json.dumps(q) for q in f2qs], hash_mb, 'post=MinLength rulef=2')
+    bad = [(a['id'], a['verdict'], b['verdict'], a.get('mateLen'), b.get('mateLen')) for a, b in zip(r0, r2)
+           if a['verdict'] != b['verdict'] or (a['verdict'] == 'mate' and b['mateLen'] > a['mateLen'])]
+    rp = next(b for b in r2 if b['id'] == 'review-promote')
+    ok = not bad and rp['verdict'] == 'mate' and rp['mateLen'] == 2
+    print(f'7. rulef=2: {len(f2qs)} questions, mismatches {bad}, review counterexample {rp["verdict"]} '
+          f'{rp.get("mateLen")} {rp.get("pv")}', 'ok' if ok else 'FAIL')
+    fails += not ok
+    # 8. threads=2: no verdict against 1 thread; certificates refused
+    rt = run_batch(binary, [json.dumps({**q, 'cert': True}) for q in qs], hash_mb, 'threads=2')
+    contra = [(a['id'], a['verdict'], b['verdict']) for a, b in zip(out1_sorted(out1, qs), rt)
+              if a['verdict'] in ('mate', 'nomate') and b['verdict'] in ('mate', 'nomate') and a['verdict'] != b['verdict']]
+    refused = all(b.get('cert', {}).get('reason') == 'certificates need threads=1' for b in rt
+                  if b['verdict'] in ('mate', 'nomate'))
+    ok = not contra and refused
+    print(f'8. threads=2: contradictions {contra}, certificates refused {refused}', 'ok' if ok else 'FAIL')
+    fails += not ok
+    # 9. input errors: bad arguments stop the batch with a message; bad lines answer "error" and the batch goes on
+    _, text = run_batch(binary, ['{"id": 1, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}'], hash_mb, 'rulef=1', expect=0)
+    arg_ok = 'rulef must be 0 or 2' in text
+    _, text2 = run_batch(binary, ['{"id": 1, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}'], hash_mb, 'nodes=abc', expect=0)
+    arg_ok = arg_ok and 'bad tsume-batch argument' in text2
+    lines = [r'{"id": "u", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1\uZZZZ"}',
+             '{"id": "board", "sfen": "8k/9/9/9/9/9/9/9 b G 1"}',
+             '{"id": "big", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "nodes": 99999999999999999999999}',
+             '{"id": "rulef", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "rulef": 1}',
+             '{"id": "ok", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}']
+    re_ = run_batch(binary, lines, hash_mb)
+    line_ok = [r['verdict'] for r in re_] == ['error'] * 4 + ['nomate']
+    ok = arg_ok and line_ok
+    print(f'9. input errors: arguments {arg_ok}, lines {[(r["id"], r.get("error", r["verdict"])) for r in re_]}',
+          'ok' if ok else 'FAIL')
     fails += not ok
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)

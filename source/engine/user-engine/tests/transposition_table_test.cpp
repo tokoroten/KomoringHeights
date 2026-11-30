@@ -147,3 +147,39 @@ TEST_F(TranspositionTableTest, Capacity) {
   EXPECT_CALL(tt_.GetRegularTable(), Capacity()).WillOnce(Return(334));
   EXPECT_EQ(tt_.Capacity(), 334);
 }
+
+TEST_F(TranspositionTableTest, SaveLoadWithRuleTag) {
+  std::stringstream ss;
+  EXPECT_CALL(tt_.GetRegularTable(), Save).WillOnce([](std::ostream& os) -> std::ostream& { return os; });
+  tt_.Save(ss, 1);
+
+  EXPECT_CALL(tt_.GetRegularTable(), Load).WillOnce([](std::istream& is) -> std::istream& { return is; });
+  EXPECT_TRUE(tt_.Load(ss, 1));
+}
+
+TEST_F(TranspositionTableTest, LoadRejectsOtherRuleTag) {
+  // 無駄合の扱いが違う表は読まない
+  std::stringstream ss;
+  EXPECT_CALL(tt_.GetRegularTable(), Save).WillOnce([](std::ostream& os) -> std::ostream& { return os; });
+  tt_.Save(ss, 0);
+
+  EXPECT_CALL(tt_.GetRegularTable(), Load).Times(0);
+  EXPECT_FALSE(tt_.Load(ss, 1));
+}
+
+TEST_F(TranspositionTableTest, LoadRejectsUntaggedFile) {
+  // 印の無い古い形式（先頭がエントリ数）は読まない
+  std::stringstream ss;
+  const std::uint64_t used_entries = 3;
+  ss.write(reinterpret_cast<const char*>(&used_entries), sizeof(used_entries));
+  ss.write(std::string(3 * sizeof(komori::tt::Entry), '\0').data(), 3 * sizeof(komori::tt::Entry));
+
+  EXPECT_CALL(tt_.GetRegularTable(), Load).Times(0);
+  EXPECT_FALSE(tt_.Load(ss, 0));
+}
+
+TEST_F(TranspositionTableTest, LoadRejectsShortFile) {
+  std::stringstream ss;
+  EXPECT_CALL(tt_.GetRegularTable(), Load).Times(0);
+  EXPECT_FALSE(tt_.Load(ss, 0));
+}

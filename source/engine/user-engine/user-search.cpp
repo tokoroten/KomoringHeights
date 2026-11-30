@@ -9,8 +9,8 @@
 #include "../../usi.h"
 #include "komoring_heights.hpp"
 #include "path_keys.hpp"
-#include "tsume_json.hpp"
 #include "thread_initialization.hpp"
+#include "tsume_json.hpp"
 #include "typedefs.hpp"
 
 #if defined(USER_ENGINE)
@@ -160,8 +160,8 @@ void Thread::search() {
     g_search_result = result;
     if (g_cert_mode && Threads.size() == 1) {
       const auto t0 = std::chrono::steady_clock::now();
-      g_cert_result = g_searcher.BuildCertificate(rootPos, IsPosOrNode(rootPos), result, g_cert_nodes, g_cert_steps,
-                                                   g_cert_oracle);
+      g_cert_result =
+          g_searcher.BuildCertificate(rootPos, IsPosOrNode(rootPos), result, g_cert_nodes, g_cert_steps, g_cert_oracle);
       g_cert_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
   }
@@ -171,7 +171,8 @@ void Thread::search() {
 // TSUME fork: batch mode
 //
 //   tsume-batch [hash=<MB>] [nodes=<default budget>] [post=None|UpperBound|Full] [in=<path>] [out=<path>]
-//               [rulef=0|2] [threads=<N>] [clearlog=1|0] [cert=0|1] [certnodes=<extra nodes>] [certsteps=<builder steps>] [certoracle=<nodes per nm2 query>]
+//               [rulef=0|2] [threads=<N>] [clearlog=1|0] [cert=0|1] [certnodes=<extra nodes>] [certsteps=<builder
+//               steps>] [certoracle=<nodes per nm2 query>]
 //
 // Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
 // line "end". Each question is searched with 1 thread, an exact node limit, and a cleared transposition table, so the
@@ -183,9 +184,10 @@ void Thread::search() {
 //                optional "cert", "certNodes", "certSteps", "certOracle" (override the batch arguments).
 // Output fields: "id", "verdict" ("mate" | "nomate" | "unknown" | "error"), "state" (root NodeState), "nodes",
 //                "rootOr", "mateLen" and "pv" (mate only), "gc"/"gcRep" (GC calls of the regular /
-//                repetition table), "clearMs" (TT clear before the question), "ms" (wall time, not deterministic), "error".
-//                With cert=1 (or "cert": true in the question): "cert" = {"kind", "built", "certificate", "positions",
-//                "choices", "bytes", "steps", "searchNodes", "maxDepth", "reason", "ms"} for mate / nomate answers.
+//                repetition table), "clearMs" (TT clear before the question), "ms" (wall time, not deterministic),
+//                "error". With cert=1 (or "cert": true in the question): "cert" = {"kind", "built", "certificate",
+//                "positions", "choices", "bytes", "steps", "searchNodes", "maxDepth", "reason", "ms"} for mate / nomate
+//                answers.
 // ---------------------------------------------------------------------------
 namespace {
 std::string BatchStateName(komori::NodeState s) {
@@ -202,6 +204,65 @@ std::string BatchStateName(komori::NodeState s) {
 }
 
 /// sfen と手から局面を作る。失敗したら理由を返す。
+/// 盤（9 段 × 9 筋）、手番（b / w）、持ち駒の文字を確かめる。Position::set() は誤りを報告しないので先に見る。
+std::optional<std::string> ValidateSfen(const std::string& sfen) {
+  std::istringstream fields(sfen);
+  std::string board, side, hand;
+  fields >> board >> side >> hand;
+  int ranks = 1;
+  int files = 0;
+  bool promoted = false;
+  int kings = 0;
+  for (const char c : board) {
+    if (c == '/') {
+      if (files != 9 || promoted) {
+        return std::string{"bad sfen board"};
+      }
+      ++ranks;
+      files = 0;
+    } else if (c >= '1' && c <= '9') {
+      if (promoted) {
+        return std::string{"bad sfen board"};
+      }
+      files += c - '0';
+    } else if (c == '+') {
+      if (promoted) {
+        return std::string{"bad sfen board"};
+      }
+      promoted = true;
+    } else if (std::string{"PLNSBRGKplnsbrgk"}.find(c) != std::string::npos) {
+      if (promoted && std::string{"GKgk"}.find(c) != std::string::npos) {
+        return std::string{"bad sfen board"};
+      }
+      kings += (c == 'K' || c == 'k') ? 1 : 0;
+      promoted = false;
+      ++files;
+    } else {
+      return std::string{"bad sfen board"};
+    }
+    if (files > 9) {
+      return std::string{"bad sfen board"};
+    }
+  }
+  if (ranks != 9 || files != 9 || promoted) {
+    return std::string{"bad sfen board"};
+  }
+  if (kings == 0) {
+    return std::string{"bad sfen: no king"};
+  }
+  if (side != "b" && side != "w") {
+    return std::string{"bad sfen side"};
+  }
+  if (hand != "-") {
+    for (const char c : hand) {
+      if (!(c >= '0' && c <= '9') && std::string{"PLNSBRGplnsbrg"}.find(c) == std::string::npos) {
+        return std::string{"bad sfen hand"};
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<std::string> BatchSetPosition(Position& pos,
                                             StateListPtr& states,
                                             const std::string& sfen,
@@ -214,6 +275,9 @@ std::optional<std::string> BatchSetPosition(Position& pos,
   }
   if (nf < 3) {
     return std::string{"bad sfen"};
+  }
+  if (auto e = ValidateSfen(sfen)) {
+    return e;
   }
   states = StateListPtr(new StateList(1));
   pos.set(sfen, &states->back(), Threads.main());
@@ -336,17 +400,27 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   bool clear_log = true;
   std::uint64_t threads = 1;
   std::string arg;
-  while (is >> arg) {
+  // 例外は使えない（-fno-exceptions）ので、数は DecodeUint で読む
+  bool bad_arg = false;
+  const auto read_uint = [&](const std::string& val, std::uint64_t& target) {
+    if (const auto v = komori::tjson::DecodeUint(val)) {
+      target = *v;
+    } else {
+      bad_arg = true;
+    }
+  };
+  while (!bad_arg && is >> arg) {
     const auto eq = arg.find('=');
     if (eq == std::string::npos) {
       continue;
     }
     const auto key = arg.substr(0, eq);
     const auto val = arg.substr(eq + 1);
+    std::uint64_t num = 0;
     if (key == "hash") {
-      hash_mb = std::stoull(val);
+      read_uint(val, hash_mb);
     } else if (key == "nodes") {
-      default_nodes = std::stoull(val);
+      read_uint(val, default_nodes);
     } else if (key == "post") {
       post = val;
     } else if (key == "in") {
@@ -356,18 +430,28 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     } else if (key == "cert") {
       cert_default = (val == "1" || val == "true");
     } else if (key == "certnodes") {
-      cert_nodes = std::stoull(val);
+      read_uint(val, cert_nodes);
     } else if (key == "certsteps") {
-      cert_steps = std::stoull(val);
+      read_uint(val, cert_steps);
     } else if (key == "certoracle") {
-      cert_oracle = std::stoull(val);
+      read_uint(val, cert_oracle);
     } else if (key == "rulef") {
-      rulef_default = std::stoi(val);
+      read_uint(val, num);
+      rulef_default = num == 0 || num == 2 ? static_cast<int>(num) : -1;
     } else if (key == "threads") {
-      threads = std::max<std::uint64_t>(1, std::stoull(val));
+      read_uint(val, threads);
+      threads = std::max<std::uint64_t>(1, std::min<std::uint64_t>(threads, 512));
     } else if (key == "clearlog") {
       clear_log = (val == "1" || val == "true");
     }
+  }
+  if (bad_arg) {
+    sync_cout << "info string error: bad tsume-batch argument " << arg << sync_endl;
+    return;
+  }
+  if (rulef_default != 0 && rulef_default != 2) {
+    sync_cout << "info string error: rulef must be 0 or 2" << sync_endl;
+    return;
   }
 
   Options["Threads"] = std::to_string(threads);
@@ -380,6 +464,13 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   // 1 スレッドなので、問いごとの表の消去は使い始めたエントリだけでよい（全体を消したのと同じ中身になる）
   // 使った分だけ消すログは 1 スレッド用（通常表のエントリを作る手に共通のロックが無い）
   g_searcher.SetUsedEntryLog(clear_log && threads == 1);
+  // どの経路で抜けても、まとめ流し用の状態を戻す（ログは 1 スレッド用なので、後の普通の探索に残さない）
+  struct BatchStateGuard {
+    ~BatchStateGuard() {
+      g_searcher.SetUsedEntryLog(false);
+      g_batch_mode = false;
+    }
+  } batch_state_guard;
   g_option.silent = true;
   g_option.exact_nodes_limit = true;
 
@@ -426,9 +517,13 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     std::uint64_t q_cert_nodes = cert_nodes;
     std::uint64_t q_cert_steps = cert_steps;
     std::uint64_t q_cert_oracle = cert_oracle;
+    // 例外は使えない（-fno-exceptions）ので、読み取りはどれも誤りを値で返す
     auto error = BatchParse(line, id, sfen, moves, nodes, cert, rulef, q_cert_nodes, q_cert_steps, q_cert_oracle);
     if (!error) {
       error = BatchSetPosition(pos, states, sfen, moves);
+    }
+    if (id.empty()) {
+      id = "null";
     }
     if (error) {
       *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":" << komori::tjson::Quote(*error) << "}"
@@ -480,8 +575,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     }
 
     if (komori::g_move_overflow.load()) {
-      *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":\"more than "
-           << komori::kMaxCheckMovesPerNode << " moves at a node\",\"nodes\":" << searched << "}" << std::endl;
+      *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":\"more than " << komori::kMaxCheckMovesPerNode
+           << " moves at a node\",\"nodes\":" << searched << "}" << std::endl;
       continue;
     }
 
@@ -515,8 +610,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
          << ",\"steps\":" << c.steps << ",\"searchNodes\":" << c.search_nodes << ",\"maxDepth\":" << c.max_depth
          << ",\"ms\":" << static_cast<std::uint64_t>(g_cert_ms) << "}";
     }
-    os << ",\"gc\":" << komori::tt::g_gc_count_regular.load() << ",\"gcRep\":" << komori::tt::g_gc_count_repetition.load()
-       << ",\"clearMs\":" << clear_ms.count();
+    os << ",\"gc\":" << komori::tt::g_gc_count_regular.load()
+       << ",\"gcRep\":" << komori::tt::g_gc_count_repetition.load() << ",\"clearMs\":" << clear_ms.count();
     os << ",\"ms\":" << std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count() << "}";
     *out << os.str() << std::endl;
   }
@@ -524,9 +619,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   g_batch_mode = false;
 }
 
-
-// TSUME fork (debug): tsume-describe [verbose=1] -- reads {"sfen", "certificate"} per line from stdin and prints what the
-// certificate proves under this engine's move generation (the same rules as TSUME's checker).
+// TSUME fork (debug): tsume-describe [verbose=1] -- reads {"sfen", "certificate"} per line from stdin and prints what
+// the certificate proves under this engine's move generation (the same rules as TSUME's checker).
 void tsume_describe_cmd(std::istringstream& is) {
   bool verbose = false;
   std::string arg;

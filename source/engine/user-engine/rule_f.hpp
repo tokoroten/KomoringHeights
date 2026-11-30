@@ -11,7 +11,10 @@
  * - F2 applies to D only when D is interposable and every legal reply of D is a drop onto a square strictly between S
  *   and the king (no king move, no capture of the checker, no board-move interposition).
  * - A drop r onto Q is futile iff S can capture the dropped piece on Q (non-promoting form first, then promoting; a
- *   form counts only if it is legal and gives check) and the defence position E after that capture is futile-mated.
+ *   form counts only if it is legal and gives check; the promoting form needs the source or the destination in the
+ *   promotion zone, which pseudo_legal_s / legal do not check) and the defence position E after that capture is
+ *   futile-mated. The answer depends on the dropped piece (the capture puts it in the attacker's hand and changes the
+ *   defender's next drops), so each drop is judged on its own.
  * - E is futile-mated iff E has no legal reply, or F2 applies to E and every legal reply of E is futile.
  *
  * Every step shortens the check line, so the recursion is at most 7 captures deep. With the option on, a futile drop
@@ -77,6 +80,10 @@ inline bool IsFutileDrop(Position& pos, Square s, Move r, int depth) {
     Move c = promote ? make_move_promote(s, q, pc) : make_move(s, q, pc);
     if (promote && !(type_of(pc) < GOLD && type_of(pc) != KING)) {
       continue;  // 成れない駒（金・玉・成駒）
+    }
+    // 成れるのは移動元か移動先が敵陣のときだけ。pseudo_legal_s / legal はこれを確かめない（生成器の手が前提のため）
+    if (promote && !canPromote(pos.side_to_move(), s, q)) {
+      continue;
     }
     if (!pos.pseudo_legal_s<true>(c) || !pos.legal(c) || !pos.gives_check(c)) {
       continue;
