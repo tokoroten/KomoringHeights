@@ -42,6 +42,13 @@ class KomoringHeights {
   void Init(const EngineOption& option, std::uint32_t num_threads);
   /// 置換表の内容をすべて削除する。ベンチマーク用。
   void Clear();
+  /**
+   * @brief `Clear()` で、前回の `Clear()` のあとに使い始めたエントリだけを消すようにする。
+   * @param enable 有効にするなら true
+   *
+   * 1 スレッドで探索するときだけ使うこと。
+   */
+  void SetUsedEntryLog(bool enable) { tt_.SetUsedEntryLog(enable); }
 
   /**
    * @brief 詰み手順を取得する

@@ -10,6 +10,7 @@
 
 #include "ttentry.hpp"
 #include "typedefs.hpp"
+#include "used_index_log.hpp"
 
 namespace komori::tt {
 /**
@@ -28,8 +29,11 @@ class CircularEntryPointer {
    * @param end_ptr   区間の末尾
    * @pre curr_ptr ∈ [begin_itr, end_ptr)
    */
-  constexpr CircularEntryPointer(Entry* curr_ptr, Entry* begin_ptr, Entry* end_ptr) noexcept
-      : curr_ptr_{curr_ptr}, begin_ptr_{begin_ptr}, end_ptr_{end_ptr} {}
+  constexpr CircularEntryPointer(Entry* curr_ptr,
+                                 Entry* begin_ptr,
+                                 Entry* end_ptr,
+                                 UsedIndexLog* used_log = nullptr) noexcept
+      : curr_ptr_{curr_ptr}, begin_ptr_{begin_ptr}, end_ptr_{end_ptr}, used_log_{used_log} {}
   /// Default constructor(default)
   CircularEntryPointer() = default;
   /// Copy constructor(default)
@@ -79,13 +83,21 @@ class CircularEntryPointer {
   /// ポインタのメンバへアクセスする
   constexpr const Entry* operator->() const noexcept { return curr_ptr_; }
 
+  /// 現在指しているエントリを使い始めたことを覚える（`RegularTable::SetUsedEntryLog()` が有効なときだけ）
+  void NoteUsed() {
+    if (used_log_ != nullptr) {
+      used_log_->Add(static_cast<std::size_t>(curr_ptr_ - begin_ptr_));
+    }
+  }
+
   /// 生ポインタを取得する（テスト用）
   constexpr Entry* data() const noexcept { return curr_ptr_; }
 
  private:
-  Entry* curr_ptr_;   ///< 現在指している位置
-  Entry* begin_ptr_;  ///< 区間の先頭
-  Entry* end_ptr_;    ///< 区間の末尾
+  Entry* curr_ptr_;                  ///< 現在指している位置
+  Entry* begin_ptr_;                 ///< 区間の先頭
+  Entry* end_ptr_;                   ///< 区間の末尾
+  UsedIndexLog* used_log_{nullptr};  ///< 使い始めたエントリを覚えるログ（無効なら nullptr）
 };
 
 namespace detail {
@@ -157,6 +169,7 @@ class RegularTable {
 
     entries_.resize(num_entries);
     entries_.shrink_to_fit();
+    used_log_.SetLimit(entries_.size() / 8);
 
     Clear();
   }
@@ -165,9 +178,28 @@ class RegularTable {
    * @brief 以前の探索結果をすべて消去する。
    */
   void Clear() {
-    for (auto&& entry : entries_) {
-      entry.SetNull();
+    if (use_used_log_ && used_log_.Usable()) {
+      for (const auto idx : used_log_.Indices()) {
+        entries_[idx].SetNull();
+      }
+    } else {
+      for (auto&& entry : entries_) {
+        entry.SetNull();
+      }
     }
+    used_log_.Reset();
+  }
+
+  /**
+   * @brief `Clear()` で、前回の `Clear()` のあとに使い始めたエントリだけを消すようにする。
+   * @param enable 有効にするなら true
+   *
+   * 有効にすると、エントリを使い始めるたびにその添字を覚えるので、探索は 1 スレッドで行うこと。
+   * 消したあとの表の中身は、表全体を消したときと同じになる。
+   */
+  void SetUsedEntryLog(bool enable) {
+    use_used_log_ = enable;
+    used_log_.Overflow();
   }
 
   /**
@@ -186,7 +218,7 @@ class RegularTable {
     const Key hash_low = board_key & Key{0xffff'ffffULL};
     auto idx = (hash_low * entries_.size()) >> 32;
     auto data = entries_.data();
-    return {data + idx, data, data + entries_.size()};
+    return {data + idx, data, data + entries_.size(), use_used_log_ ? &used_log_ : nullptr};
   }
 
   /**
@@ -265,6 +297,8 @@ class RegularTable {
 
     // 置換表に歯抜けがあるとエントリにアクセスできないため、コンパクションは必須。
     CompactEntries();
+    // エントリを動かしたので、次の消去は表全体を走査する
+    used_log_.Overflow();
   }
 
   /**
@@ -309,6 +343,7 @@ class RegularTable {
    * @see Save()
    */
   std::istream& Load(std::istream& is) {
+    used_log_.Overflow();
     std::uint64_t used_entries{};
     is.read(reinterpret_cast<char*>(&used_entries), sizeof(used_entries));
     const std::uint64_t loop_count = std::min<std::uint64_t>(used_entries, entries_.size() - 1);
@@ -342,6 +377,7 @@ class RegularTable {
    * GC + コンパクションを同時に単体テストするのは厳しいので、コンパクションだけ行えるようにしておく。
    */
   void CompactEntries() {
+    used_log_.Overflow();
     // entries_ の最初の部分が若干コンパクションしきれない可能性があるが目を瞑る
     for (auto&& entry : entries_) {
       const std::lock_guard lock(entry);
@@ -367,6 +403,8 @@ class RegularTable {
    * @brief 通常エントリの本体。
    */
   std::vector<Entry> entries_;
+  UsedIndexLog used_log_;     ///< 前回の `Clear()` のあとに使い始めたエントリの添字
+  bool use_used_log_{false};  ///< `used_log_` を使うか
 };
 }  // namespace komori::tt
 

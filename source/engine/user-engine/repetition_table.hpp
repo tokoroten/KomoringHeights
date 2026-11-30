@@ -11,6 +11,7 @@
 #include "../../types.h"
 #include "mate_len.hpp"
 #include "shared_exclusive_lock.hpp"
+#include "used_index_log.hpp"
 
 namespace komori::tt {
 /**
@@ -70,7 +71,15 @@ class RepetitionTable {
     next_gc_ = kInitialGcDuration;
 
     const TableEntry initial_entry{kEmptyKey, 0, kMinus1MateLen16, 0};
-    std::fill(hash_table_.begin(), hash_table_.end(), initial_entry);
+    if (used_log_.Usable()) {
+      // 前回の Clear() のあとに書いた要素だけを戻す。ほかの要素は初期値のままなので、全体を埋めたのと同じになる。
+      for (const auto idx : used_log_.Indices()) {
+        hash_table_[idx] = initial_entry;
+      }
+    } else {
+      std::fill(hash_table_.begin(), hash_table_.end(), initial_entry);
+    }
+    used_log_.Reset();
   }
 
   /**
@@ -87,6 +96,7 @@ class RepetitionTable {
       entries_per_generation_ = std::max<std::size_t>(table_size / kGenerationPerTableSize, 1);
       hash_table_.resize(table_size);
       hash_table_.shrink_to_fit();
+      used_log_.SetLimit(table_size / 8);
       Clear();
     }
   }
@@ -108,6 +118,7 @@ class RepetitionTable {
 
     if (hash_table_[index].key == kEmptyKey) {
       hash_table_[index] = TableEntry{path_key, depth, len16, generation_};
+      used_log_.Add(index);
       entry_count_++;
       if (entry_count_ >= next_generation_update_) {
         generation_++;
@@ -199,6 +210,8 @@ class RepetitionTable {
    * エントリをできるだけ手前に詰める。（コンパクション）
    */
   void CollectGarbage() {
+    // エントリを消したり動かしたりするので、次の Clear() は表全体を埋める
+    used_log_.Overflow();
     // [erased_generation, generation_] の範囲のエントリだけを残す。
     const auto erased_generation = generation_ - kGcKeepGeneration;
 
@@ -244,6 +257,7 @@ class RepetitionTable {
   Generation next_gc_{};                    ///< 次回GCを行うGeneration
   std::uint64_t entries_per_generation_{};  ///< 1 generationあたりのエントリ数
   std::vector<TableEntry> hash_table_{};    ///< 置換表本体
+  UsedIndexLog used_log_{};                 ///< 前回の `Clear()` のあとに書いた要素の添字
 };
 }  // namespace komori::tt
 
