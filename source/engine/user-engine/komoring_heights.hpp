@@ -6,6 +6,7 @@
 
 #include <vector>
 
+#include "certificate.hpp"
 #include "engine_option.hpp"
 #include "expansion_stack.hpp"
 #include "pv_list.hpp"
@@ -67,6 +68,21 @@ class KomoringHeights {
    * @return 探索結果
    */
   NodeState Search(const Position& n, bool is_root_or_node);
+
+  /**
+   * @brief TSUME fork: Search() の答えの証明書（不詰なら nm2、詰みなら m1）を作る。
+   * @param n 現局面（Search() と同じ根）
+   * @param is_root_or_node `n` が OR node かどうか
+   * @param state Search() の答え
+   * @param node_budget 詰みの証明の補いの探索に使ってよいノード数（0 は上限なし）
+   * @param step_limit 組み立てで展開する攻め方の局面の上限
+   * @pre Search() の直後に、同じスレッド（tl_thread_id == 0、1 スレッド）から呼ぶ
+   */
+  CertificateResult BuildCertificate(const Position& n,
+                                     bool is_root_or_node,
+                                     NodeState state,
+                                     std::uint64_t node_budget,
+                                     std::uint64_t step_limit);
 
  private:
   /**

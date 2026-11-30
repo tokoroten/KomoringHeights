@@ -22,6 +22,12 @@ std::atomic_bool g_path_key_init_flag;
 komori::NodeState g_search_result = komori::NodeState::kUnknown;
 /// TSUME fork: まとめ流しの最中は USI の結果行を出さない
 bool g_batch_mode = false;
+/// TSUME fork: 探索のあとに証明書を作るか、その予算、結果
+bool g_cert_mode = false;
+std::uint64_t g_cert_nodes = 0;
+std::uint64_t g_cert_steps = 0;
+komori::CertificateResult g_cert_result;
+double g_cert_ms = 0;
 
 /// 局面が OR node っぽいかどうかを調べる。困ったら OR node として処理する。
 bool IsPosOrNode(const Position& root_pos) {
@@ -149,6 +155,11 @@ void Thread::search() {
   const auto result = g_searcher.Search(rootPos, IsPosOrNode(rootPos));
   if (id() == 0) {
     g_search_result = result;
+    if (g_cert_mode && Threads.size() == 1) {
+      const auto t0 = std::chrono::steady_clock::now();
+      g_cert_result = g_searcher.BuildCertificate(rootPos, IsPosOrNode(rootPos), result, g_cert_nodes, g_cert_steps);
+      g_cert_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
   }
 }
 
@@ -156,6 +167,7 @@ void Thread::search() {
 // TSUME fork: batch mode
 //
 //   tsume-batch [hash=<MB>] [nodes=<default budget>] [post=None|UpperBound|Full] [in=<path>] [out=<path>]
+//               [cert=0|1] [certnodes=<extra nodes for m1>] [certsteps=<builder steps>]
 //
 // Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
 // line "end". Each question is searched with 1 thread, an exact node limit, and a cleared transposition table, so the
@@ -166,6 +178,8 @@ void Thread::search() {
 //                (budget, 0 = unlimited).
 // Output fields: "id", "verdict" ("mate" | "nomate" | "unknown" | "error"), "state" (root NodeState), "nodes",
 //                "rootOr", "mateLen" and "pv" (mate only), "ms" (wall time, not deterministic), "error".
+//                With cert=1 (or "cert": true in the question): "cert" = {"kind", "built", "certificate", "positions",
+//                "choices", "bytes", "steps", "searchNodes", "maxDepth", "reason", "ms"} for mate / nomate answers.
 // ---------------------------------------------------------------------------
 namespace {
 std::string BatchStateName(komori::NodeState s) {
@@ -215,7 +229,8 @@ std::optional<std::string> BatchParse(const std::string& line,
                                       std::string& id,
                                       std::string& sfen,
                                       std::vector<std::string>& moves,
-                                      std::uint64_t& nodes) {
+                                      std::uint64_t& nodes,
+                                      bool& cert) {
   std::map<std::string, std::string> obj;
   if (!komori::tjson::ParseObject(line, obj)) {
     return std::string{"bad json"};
@@ -231,6 +246,9 @@ std::optional<std::string> BatchParse(const std::string& line,
       return std::string{"bad nodes"};
     }
     nodes = *v;
+  }
+  if (obj.count("cert")) {
+    cert = (obj["cert"] == "true" || obj["cert"] == "1");
   }
   if (obj.count("sfen")) {
     const auto v = komori::tjson::DecodeString(obj["sfen"]);
@@ -281,6 +299,9 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   std::string post = "None";
   std::string in_path;
   std::string out_path;
+  bool cert_default = false;
+  std::uint64_t cert_nodes = 10000000;
+  std::uint64_t cert_steps = 1000000;
   std::string arg;
   while (is >> arg) {
     const auto eq = arg.find('=');
@@ -299,6 +320,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       in_path = val;
     } else if (key == "out") {
       out_path = val;
+    } else if (key == "cert") {
+      cert_default = (val == "1" || val == "true");
+    } else if (key == "certnodes") {
+      cert_nodes = std::stoull(val);
+    } else if (key == "certsteps") {
+      cert_steps = std::stoull(val);
     }
   }
 
@@ -350,7 +377,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     std::string sfen;
     std::vector<std::string> moves;
     std::uint64_t nodes = default_nodes;
-    auto error = BatchParse(line, id, sfen, moves, nodes);
+    bool cert = cert_default;
+    auto error = BatchParse(line, id, sfen, moves, nodes, cert);
     if (!error) {
       error = BatchSetPosition(pos, states, sfen, moves);
     }
@@ -361,11 +389,18 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     }
 
     const bool root_or = IsPosOrNode(pos);
+    const std::string root_sfen = pos.sfen();
     g_option.nodes_limit = nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes;
     g_searcher.SetOption(g_option);
     g_searcher.Clear();
     g_search_result = komori::NodeState::kUnknown;
+    g_cert_mode = cert;
+    g_cert_nodes = cert_nodes;
+    g_cert_steps = cert_steps;
+    g_cert_result = komori::CertificateResult{};
+    g_cert_ms = 0;
 
+    komori::g_move_overflow.store(false);
     Search::LimitsType limits;
     limits.mate = INT32_MAX;
     const auto t0 = std::chrono::steady_clock::now();
@@ -374,7 +409,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     const auto t1 = std::chrono::steady_clock::now();
 
     const auto state = g_search_result;
-    const auto searched = Threads.nodes_searched();
+    const auto searched = Threads.nodes_searched() - g_cert_result.search_nodes;
     std::string verdict = "unknown";
     if (state == komori::NodeState::kProven) {
       verdict = "mate";
@@ -382,9 +417,16 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       verdict = "nomate";
     }
 
+    if (komori::g_move_overflow.load()) {
+      *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":\"more than "
+           << komori::kMaxCheckMovesPerNode << " moves at a node\",\"nodes\":" << searched << "}" << std::endl;
+      continue;
+    }
+
     std::ostringstream os;
     os << "{\"id\":" << id << ",\"verdict\":\"" << verdict << "\",\"state\":\"" << BatchStateName(state)
-       << "\",\"nodes\":" << searched << ",\"rootOr\":" << (root_or ? "true" : "false");
+       << "\",\"nodes\":" << searched << ",\"rootOr\":" << (root_or ? "true" : "false")
+       << ",\"rootSfen\":" << komori::tjson::Quote(root_sfen);
     if (state == komori::NodeState::kProven) {
       const auto& best = g_searcher.BestMoves();
       os << ",\"mateLen\":" << best.size() << ",\"pv\":[";
@@ -393,11 +435,54 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       }
       os << "]";
     }
+    if (cert && !g_cert_result.kind.empty()) {
+      const auto& c = g_cert_result;
+      os << ",\"cert\":{\"kind\":\"" << c.kind << "\",\"built\":" << (c.built ? "true" : "false");
+      if (c.built) {
+        os << ",\"certificate\":" << komori::tjson::Quote(c.certificate);
+      } else {
+        os << ",\"reason\":" << komori::tjson::Quote(c.reason);
+      }
+      os << ",\"positions\":" << c.positions << ",\"choices\":" << c.choices << ",\"bytes\":" << c.bytes
+         << ",\"steps\":" << c.steps << ",\"searchNodes\":" << c.search_nodes << ",\"maxDepth\":" << c.max_depth
+         << ",\"ms\":" << static_cast<std::uint64_t>(g_cert_ms) << "}";
+    }
     os << ",\"ms\":" << std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count() << "}";
     *out << os.str() << std::endl;
   }
   g_batch_mode = false;
 }
 
+
+// TSUME fork (debug): tsume-describe [verbose=1] -- reads {"sfen", "certificate"} per line from stdin and prints what the
+// certificate proves under this engine's move generation (the same rules as TSUME's checker).
+void tsume_describe_cmd(std::istringstream& is) {
+  bool verbose = false;
+  std::string arg;
+  while (is >> arg) {
+    if (arg == "verbose=1") {
+      verbose = true;
+    }
+  }
+  is_ready();
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    if (line == "end") {
+      break;
+    }
+    std::map<std::string, std::string> obj;
+    if (!komori::tjson::ParseObject(line, obj) || !obj.count("sfen") || !obj.count("certificate")) {
+      std::cout << "bad line" << std::endl;
+      continue;
+    }
+    const auto sfen = komori::tjson::DecodeString(obj["sfen"]);
+    const auto cert = komori::tjson::DecodeString(obj["certificate"]);
+    if (!sfen || !cert) {
+      std::cout << "bad line" << std::endl;
+      continue;
+    }
+    std::cout << komori::DescribeCertificate(*sfen, *cert, verbose) << std::endl;
+  }
+}
 
 #endif  // USER_ENGINE

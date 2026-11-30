@@ -131,6 +131,12 @@ class SearchMonitor {
     next_hashfull_check_ = MoveCount() + hashfull_check_interval_;
   }
 
+  /// TSUME fork: 探索局面数の上限を張り直し、止まっていた印を消す（証明書の組み立ての補いの探索に使う）
+  void SetMoveLimit(std::uint64_t move_limit) {
+    move_limit_ = move_limit;
+    stop_.store(false, std::memory_order_release);
+  }
+
   /// 今すぐ探索をやめるべきなら true
   bool ShouldStop() {
     const auto stop = stop_.load(std::memory_order_acquire);

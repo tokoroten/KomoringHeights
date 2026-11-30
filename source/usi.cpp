@@ -64,6 +64,7 @@ void user_test(Position& pos, std::istringstream& is);
 #if defined(USER_ENGINE)
 // TSUME fork: batch mode (engine/user-engine/user-search.cpp)
 void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states);
+void tsume_describe_cmd(std::istringstream& is);
 #endif
 
 #if defined(ENABLE_TEST_CMD)
@@ -920,6 +921,7 @@ void USI::loop(int argc, char* argv[])
 		else if (token == "user") user_test(pos, is);
 #if defined(USER_ENGINE)
 		else if (token == "tsume-batch") tsume_batch_cmd(pos, is, states);
+		else if (token == "tsume-describe") tsume_describe_cmd(is);
 #endif
 #endif
 
