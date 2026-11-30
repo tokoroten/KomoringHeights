@@ -255,6 +255,7 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
 
 SearchResult KomoringHeights::SearchEntry(Node& n, MateLen len) {
   SearchResult result{};
+  bool searched = false;
   PnDn thpn = (len == kDepthMaxMateLen) ? tl_thread_id : kInfinitePnDn;
   PnDn thdn = (len == kDepthMaxMateLen) ? tl_thread_id : kInfinitePnDn;
 
@@ -270,6 +271,7 @@ SearchResult KomoringHeights::SearchEntry(Node& n, MateLen len) {
     }
   }
   while (!monitor_.ShouldStop() && thpn <= kInfinitePnDn && thdn <= kInfinitePnDn) {
+    searched = true;
     if (n.GetDepth() == 0) {
       result = SearchImplForRoot(n, thpn, thdn, len);
     } else {
@@ -290,6 +292,11 @@ SearchResult KomoringHeights::SearchEntry(Node& n, MateLen len) {
     std::tie(thpn, thdn) = NextPnDnThresholds(result.Pn(), result.Dn(), thpn, thdn);
   }
 
+  if (!searched) {
+    // 一度も探索する前に打ち切られたとき、result は値初期化のまま（pn = dn = 0）で、詰みに見えてしまう。
+    // 置換表に偽の詰みを書かないよう、展開を終えた局面の今の値を使う。
+    result = expansion_list_[tl_thread_id].Current().CurrentResult(n);
+  }
   auto query = tt_.BuildQuery(n);
   query.SetResult(result);
   expansion_list_[tl_thread_id].Pop();
