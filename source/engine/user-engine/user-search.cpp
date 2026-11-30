@@ -179,7 +179,8 @@ void Thread::search() {
 //
 // Input fields : "id" (any JSON value, echoed; "qid" also accepted), "sfen" + optional "moves" (array of USI moves)
 //                or "position" (the USI position command without the word "position"), optional "nodes"
-//                (budget, 0 = unlimited), optional "rulef" (0 or 2: rule F2, futile interpositions are no replies).
+//                (budget, 0 = unlimited), optional "rulef" (0 or 2: rule F2, futile interpositions are no replies),
+//                optional "cert", "certNodes", "certSteps", "certOracle" (override the batch arguments).
 // Output fields: "id", "verdict" ("mate" | "nomate" | "unknown" | "error"), "state" (root NodeState), "nodes",
 //                "rootOr", "mateLen" and "pv" (mate only), "gc"/"gcRep" (GC calls of the regular /
 //                repetition table), "clearMs" (TT clear before the question), "ms" (wall time, not deterministic), "error".
@@ -236,7 +237,10 @@ std::optional<std::string> BatchParse(const std::string& line,
                                       std::vector<std::string>& moves,
                                       std::uint64_t& nodes,
                                       bool& cert,
-                                      int& rulef) {
+                                      int& rulef,
+                                      std::uint64_t& cert_nodes,
+                                      std::uint64_t& cert_steps,
+                                      std::uint64_t& cert_oracle) {
   std::map<std::string, std::string> obj;
   if (!komori::tjson::ParseObject(line, obj)) {
     return std::string{"bad json"};
@@ -262,6 +266,18 @@ std::optional<std::string> BatchParse(const std::string& line,
   }
   if (obj.count("cert")) {
     cert = (obj["cert"] == "true" || obj["cert"] == "1");
+  }
+  // 証明書を作る予算（問いごとに上書き）: certNodes（追加の探索ノード）、certSteps（作る手順の数）、certOracle
+  for (const auto& [name, target] : {std::pair<const char*, std::uint64_t*>{"certNodes", &cert_nodes},
+                                     std::pair<const char*, std::uint64_t*>{"certSteps", &cert_steps},
+                                     std::pair<const char*, std::uint64_t*>{"certOracle", &cert_oracle}}) {
+    if (obj.count(name)) {
+      const auto v = komori::tjson::DecodeUint(obj[name]);
+      if (!v) {
+        return std::string{"bad "} + name;
+      }
+      *target = *v;
+    }
   }
   if (obj.count("sfen")) {
     const auto v = komori::tjson::DecodeString(obj["sfen"]);
@@ -407,7 +423,10 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     std::uint64_t nodes = default_nodes;
     bool cert = cert_default;
     int rulef = rulef_default;
-    auto error = BatchParse(line, id, sfen, moves, nodes, cert, rulef);
+    std::uint64_t q_cert_nodes = cert_nodes;
+    std::uint64_t q_cert_steps = cert_steps;
+    std::uint64_t q_cert_oracle = cert_oracle;
+    auto error = BatchParse(line, id, sfen, moves, nodes, cert, rulef, q_cert_nodes, q_cert_steps, q_cert_oracle);
     if (!error) {
       error = BatchSetPosition(pos, states, sfen, moves);
     }
@@ -431,9 +450,9 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     g_search_result = komori::NodeState::kUnknown;
     // 証明書は TSUME の検査器の規約（無駄合も応手）で作るので、無駄合を除いた探索からは作れない
     g_cert_mode = cert && rulef == 0 && threads == 1;
-    g_cert_nodes = cert_nodes;
-    g_cert_steps = cert_steps;
-    g_cert_oracle = cert_oracle;
+    g_cert_nodes = q_cert_nodes;
+    g_cert_steps = q_cert_steps;
+    g_cert_oracle = q_cert_oracle;
     g_cert_result = komori::CertificateResult{};
     g_cert_ms = 0;
 
