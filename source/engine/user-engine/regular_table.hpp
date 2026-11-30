@@ -79,6 +79,9 @@ class CircularEntryPointer {
   /// ポインタのメンバへアクセスする
   constexpr const Entry* operator->() const noexcept { return curr_ptr_; }
 
+  /// 循環領域の要素数
+  constexpr std::size_t Size() const noexcept { return static_cast<std::size_t>(end_ptr_ - begin_ptr_); }
+
   /// 生ポインタを取得する（テスト用）
   constexpr Entry* data() const noexcept { return curr_ptr_; }
 
@@ -318,9 +321,15 @@ class RegularTable {
       is.read(reinterpret_cast<char*>(&entry), sizeof(entry));
 
       auto ptr = PointerOf(entry.BoardKey());
-      for (; !ptr->IsNull(); ++ptr) {
+      std::size_t steps = 0;
+      for (; !ptr->IsNull() && steps < ptr.Size(); ++ptr, ++steps) {
       }
-      *ptr = entry;
+      if (ptr->IsNull()) {
+        *ptr = entry;
+      } else {
+        // 空きが無い（読み込む前から表が埋まっていた）。残りは読まない
+        break;
+      }
     }
 
     return is;

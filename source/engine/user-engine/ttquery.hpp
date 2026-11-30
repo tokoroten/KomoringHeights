@@ -123,7 +123,9 @@ class Query {
     bool found_exact = false;
     BitSet64 sum_mask = BitSet64::Full();
 
-    for (auto itr = initial_entry_pointer_; !itr->IsNull(); ++itr) {
+    // 置換表が空きなく埋まっていると空のエントリに出会わないので、1 周で打ち切る
+    std::size_t steps = 0;
+    for (auto itr = initial_entry_pointer_; !itr->IsNull() && steps < itr.Size(); ++itr, ++steps) {
       std::shared_lock lock(*itr);
       // 本来は lock 後にも !itr->Null() のチェックが必要だが、itr->Hand() == kNullHand のとき itr->LookUp() が必ず
       // 失敗するので、このタイミングでのチェックは省略できる。
@@ -183,7 +185,9 @@ class Query {
 
     Key parent_board_key = kNullKey;
     Hand parent_hand = kNullHand;
-    for (auto itr = initial_entry_pointer_; !itr->IsNull(); ++itr) {
+    // 置換表が空きなく埋まっていると空のエントリに出会わないので、1 周で打ち切る
+    std::size_t steps = 0;
+    for (auto itr = initial_entry_pointer_; !itr->IsNull() && steps < itr.Size(); ++itr, ++steps) {
       const std::shared_lock lock(*itr);
       if (itr->IsFor(board_key_)) {
         itr->UpdateParentCandidate(hand_, pn, dn, parent_board_key, parent_hand);
@@ -208,7 +212,9 @@ class Query {
     MateLen disproven_len = kMinus1MateLen;
     MateLen proven_len = kDepthMaxPlus1MateLen;
 
-    for (auto itr = initial_entry_pointer_; !itr->IsNull(); ++itr) {
+    // 置換表が空きなく埋まっていると空のエントリに出会わないので、1 周で打ち切る
+    std::size_t steps = 0;
+    for (auto itr = initial_entry_pointer_; !itr->IsNull() && steps < itr.Size(); ++itr, ++steps) {
       const std::shared_lock lock(*itr);
 
       if (itr->IsFor(board_key_)) {
@@ -261,7 +267,8 @@ class Query {
       cached_entry_->unlock();
     }
 
-    for (auto itr = initial_entry_pointer_;; ++itr) {
+    std::size_t steps = 0;
+    for (auto itr = initial_entry_pointer_; steps < itr.Size(); ++itr, ++steps) {
       itr->lock();
       if (itr->IsNull()) {
         itr->Init(board_key_, hand);
@@ -273,6 +280,13 @@ class Query {
       }
       itr->unlock();
     }
+
+    // 置換表が空きなく埋まっている（GC の判定の間に埋まり切った）。置換表は探索結果の控えなので、
+    // 最初の位置のエントリを捨てて使う（GC がエントリを消すのと同じ扱い）。
+    auto itr = initial_entry_pointer_;
+    itr->lock();
+    itr->Init(board_key_, hand);
+    return cached_entry_ = &*itr;
   }
 
   /**

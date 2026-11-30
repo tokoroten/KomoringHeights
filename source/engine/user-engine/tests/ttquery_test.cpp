@@ -369,3 +369,24 @@ TEST_F(QueryTest, SetResult_RepetitionUpdate) {
   EXPECT_EQ(entries_[2].Amount(), 1);
   EXPECT_TRUE(rep_table_.Contains(path_key_, MateLen{334}));
 }
+
+TEST_F(QueryTest, FullTable) {
+  // 空きのない置換表でも、引く処理と書く処理が終わる（以前は空のエントリを探して無限ループになった）
+  for (std::size_t i = 0; i < entries_.size(); ++i) {
+    entries_[i].Init(board_key_ + 1 + i, hand_);
+  }
+
+  bool does_have_old_child{false};
+  const auto result = query_.LookUp(does_have_old_child, MateLen{334}, kDefaultInitialEvalFunc);
+  EXPECT_EQ(result.Pn(), kPnDnUnit);
+  EXPECT_EQ(result.Dn(), kPnDnUnit);
+  EXPECT_EQ(query_.FinalRange().second, komori::kDepthMaxPlus1MateLen);
+  PnDn pn{};
+  PnDn dn{};
+  EXPECT_FALSE(query_.LookUpParent(pn, dn).has_value());
+
+  // 書くときは、最初の位置のエントリを捨てて使う。書いた結果は引ける
+  query_.SetResult(SearchResult::MakeFinal<false>(hand_, MateLen{33}, 1));
+  const auto result2 = query_.LookUp(does_have_old_child, MateLen{33}, kDefaultInitialEvalFunc);
+  EXPECT_EQ(result2.Dn(), 0);
+}
