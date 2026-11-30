@@ -226,6 +226,26 @@ class Query {
   }
 
   /**
+   * @brief TSUME fork: 持ち駒が完全に一致するエントリだけを見た (最長不詰手数, 最短詰み手数)。
+   * 盤面と攻め方の持ち駒が同じなら局面は同じ（駒の総数は一定）なので、探索が実際に訪れた局面の値になる。
+   * エントリが無ければ (kMinus1MateLen, kDepthMaxPlus1MateLen)。`visited` にはエントリがあったかを書く。
+   */
+  std::pair<MateLen, MateLen> ExactFinalRange(bool& visited) const noexcept {
+    MateLen disproven_len = kMinus1MateLen;
+    MateLen proven_len = kDepthMaxPlus1MateLen;
+    visited = false;
+    for (auto itr = initial_entry_pointer_; !itr->IsNull(); ++itr) {
+      const std::shared_lock lock(*itr);
+      if (itr->IsFor(board_key_, hand_)) {
+        visited = true;
+        disproven_len = std::max(disproven_len, itr->DisprovenLen());
+        proven_len = std::min(proven_len, itr->ProvenLen());
+      }
+    }
+    return {disproven_len, proven_len};
+  }
+
+  /**
    * @brief 探索結果 `result` を置換表に書き込む
    * @param result 探索結果
    * @param parent_key_hand_pair 親局面の盤面ハッシュ値と持ち駒のペア

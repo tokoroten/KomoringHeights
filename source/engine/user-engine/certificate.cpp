@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <fstream>
 #include <functional>
 #include <optional>
 #include <sstream>
@@ -92,13 +93,306 @@ std::vector<Move> OrderedLegal(const Position& pos) {
   return UsiOrdered(std::move(moves));
 }
 
-/// 閉集合（nm2）を探す。攻め方の局面のグラフを幅優先で広げ、各王手には応手を 1 つ選ぶ（安全ゲームの
-/// 最大不動点）。王手のどの応手も詰み（応手が無い、置換表に詰みの証明がある、悪い局面へ行く）になった
-/// 局面は悪い局面とし、それを選んでいた親の王手は応手を選び直す。残った局面が閉集合。
-/// 置換表は応手の順を決めるヒントにだけ使う（検査器はそれを信じない）。
+/// 閉集合（nm2）を探す。TSUME の Checker と同じ形の深さ優先: 入った局面を仮に S に入れ（余帰納）、
+/// 義務を果たせない局面が出たら、それ以降に入れた局面をすべて戻す。防御局面では、S の局面か王手の無い局面へ
+/// 行く応手、置換表にその局面そのものの不詰がある応手、持ち駒の優越による不詰がある応手、の順に USI 順で試し、
+/// どれも無ければ印の無い応手を KomoringHeights に聞いて（駒の価値の順）不詰と答えたものを試す。
+/// 置換表と KomoringHeights の答えは試す順を決めるだけで、検査器はそれを信じない。
 class NoMateBuilder {
  public:
   NoMateBuilder(tt::TranspositionTable& tt,
+                Color attacker,
+                std::uint64_t step_limit,
+                std::function<NodeState(Position&)> oracle)
+      : tt_{tt}, attacker_{attacker}, step_limit_{step_limit}, oracle_{std::move(oracle)} {}
+
+  bool Build(Node& n, CertificateResult& out) {
+    const bool root_is_or = n.IsOrNode();
+    const bool ok = root_is_or ? Attack(n) : Defense(n);
+    out.steps = steps_;
+    out.max_depth = max_depth_;
+    if (std::getenv("KH_CERT_DEBUG")) {
+      std::cerr << "nm2 debug: members " << attack_members_ << " steps " << steps_ << " maxDepth " << max_depth_
+                << " taken(member/nocheck,exact,dominance,oracle) " << hint_hist_[0] << "," << hint_hist_[1] << ","
+                << hint_hist_[2] << "," << hint_hist_[3] << " oracle " << oracle_calls_ << "/" << oracle_hits_
+                << " unknown " << oracle_unknown_ << std::endl;
+    }
+    if (!ok) {
+      out.reason = aborted_ ? abort_reason_ : "no closed set";
+      return false;
+    }
+    Emit(n.Pos(), root_is_or, out);
+    return true;
+  }
+
+  /// 補いの探索の予算を使い切ったか
+  std::function<bool()> oracle_exhausted_;
+
+ private:
+  static constexpr std::uint32_t kNoChoice = std::numeric_limits<std::uint32_t>::max();
+  /// この長さ以上の不詰が置換表にあれば印とみなす
+  static constexpr MateLen kDisprovenHint = MateLen{1000};
+  /// 辿る最大の手数（TSUME の MAX_DEPTH と同じ）
+  static constexpr std::uint32_t kMaxDepth = 1000;
+
+  struct Entry {
+    std::string key;
+    bool attack;
+    std::uint32_t choice;  ///< 防御局面: S へ入る応手の添字（USI 順）
+  };
+
+  static std::string KeyOf(bool attack, const Position& pos) { return (attack ? "A" : "D") + pos.sfen(1); }
+
+  void Admit(std::string key, bool attack) {
+    member_.emplace(key, static_cast<std::uint32_t>(set_.size()));
+    set_.push_back(Entry{std::move(key), attack, kNoChoice});
+    attack_members_ += attack;
+  }
+
+  void Rollback(std::size_t mark) {
+    for (auto i = mark; i < set_.size(); ++i) {
+      attack_members_ -= set_[i].attack;
+      member_.erase(set_[i].key);
+    }
+    set_.resize(mark);
+  }
+
+  bool Step(std::uint32_t depth) {
+    max_depth_ = std::max(max_depth_, depth);
+    if (++steps_ > step_limit_) {
+      Abort("step limit");
+      return false;
+    }
+    if (depth >= kMaxDepth) {
+      return false;  // TSUME と同じく、深すぎる道は失敗（中止ではない）
+    }
+    return !aborted_;
+  }
+
+  /// 攻め方の局面のどの王手からも S へ戻れる
+  bool Attack(Node& n) {
+    Position& pos = n.Pos();
+    const std::uint32_t depth = n.GetDepth();
+    auto key = KeyOf(true, pos);
+    if (member_.count(key)) {
+      return true;
+    }
+    if (!Step(depth)) {
+      return false;
+    }
+    const auto checks = OrderedChecks(pos);
+    const auto mark = set_.size();
+    Admit(std::move(key), true);
+    for (const auto m : checks) {
+      n.DoMove(m);
+      const bool ok = Defense(n);
+      n.UndoMove();
+      if (!ok) {
+        Rollback(mark);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// 防御局面の応手のどれかで S へ入る
+  bool Defense(Node& n) {
+    Position& pos = n.Pos();
+    const std::uint32_t depth = n.GetDepth();
+    auto key = KeyOf(false, pos);
+    if (member_.count(key)) {
+      return true;
+    }
+    if (!Step(depth)) {
+      return false;
+    }
+    const auto replies = OrderedLegal(pos);
+    if (replies.empty()) {
+      return false;
+    }
+    const auto mark = set_.size();
+    Admit(std::move(key), false);
+
+    // 段 0: S の局面か王手の無い局面へ行く応手（USI 順の最初）
+    std::vector<int> tier(replies.size(), 3);
+    std::vector<int> value(replies.size(), 0);
+    for (std::uint32_t i = 0; i < replies.size(); ++i) {
+      const Move r = replies[i];
+      if (pos.capture(r)) {
+        value[i] = -PieceValueForCert(type_of(pos.piece_on(to_sq(r))));
+      } else if (is_drop(r) || type_of(pos.moved_piece_before(r)) != KING) {
+        value[i] = PieceValueForCert(is_drop(r) ? move_dropped_piece(r) : type_of(pos.moved_piece_before(r)));
+      }
+      StateInfo si;
+      pos.do_move(r, si);
+      auto child = KeyOf(true, pos);
+      const bool member = member_.count(child) > 0;
+      if (member || OrderedChecks(pos).empty()) {
+        if (!member) {
+          Admit(std::move(child), true);
+        }
+        pos.undo_move(r);
+        set_[mark].choice = i;
+        ++hint_hist_[0];
+        return true;
+      }
+      pos.undo_move(r);
+      // 経路の鍵つきの問い合わせ: 千日手表（経路に依る不詰）も印に使う
+      const auto query = tt_.BuildChildQuery(n, r);
+      pos.do_move(r, si);
+      bool visited = false;
+      const auto [exact_disproven, exact_proven] = query.ExactFinalRange(visited);
+      const auto [disproven_len, proven_len] = query.FinalRange();
+      if (proven_len <= kDepthMaxMateLen || exact_proven <= kDepthMaxMateLen) {
+        tier[i] = 4;  // 詰みの証明がある応手は試さない
+      } else if (exact_disproven >= kDisprovenHint) {
+        tier[i] = 1;
+      } else if (disproven_len >= kDisprovenHint) {
+        tier[i] = 2;
+      }
+      pos.undo_move(r);
+    }
+
+    // 段 1, 2: 置換表の不詰の印がある応手（USI 順、KH_CERT_VALUE=1 なら駒の価値の順）
+    std::vector<std::uint32_t> by_value(replies.size());
+    for (std::uint32_t i = 0; i < replies.size(); ++i) {
+      by_value[i] = i;
+    }
+    if (std::getenv("KH_CERT_VALUE")) {
+      std::stable_sort(by_value.begin(), by_value.end(), [&value](auto a, auto b) { return value[a] < value[b]; });
+    }
+    for (int t = 1; t <= 2; ++t) {
+      for (const auto i : by_value) {
+        if (tier[i] != t) {
+          continue;
+        }
+        n.DoMove(replies[i]);
+        const bool ok = Attack(n);
+        n.UndoMove();
+        if (ok) {
+          set_[mark].choice = i;
+          ++hint_hist_[t];
+          return true;
+        }
+        if (aborted_) {
+          return false;
+        }
+      }
+    }
+
+    // 段 3: 印の無い応手を KomoringHeights に聞く（玉の移動と駒を取る手から、取る駒の価値の大きい順、次に安い合駒）
+    if (oracle_) {
+      std::vector<std::uint32_t> order;
+      for (std::uint32_t i = 0; i < replies.size(); ++i) {
+        if (tier[i] == 3) {
+          order.push_back(i);
+        }
+      }
+      std::stable_sort(order.begin(), order.end(), [&value](auto a, auto b) { return value[a] < value[b]; });
+      for (const auto i : order) {
+        n.DoMove(replies[i]);
+        ++oracle_calls_;
+        const auto state = oracle_(pos);
+        bool ok = false;
+        if (state == NodeState::kDisproven || state == NodeState::kRepetition) {
+          ++oracle_hits_;
+          ok = Attack(n);
+        } else if (state == NodeState::kUnknown) {
+          ++oracle_unknown_;
+          if (oracle_exhausted_ && oracle_exhausted_()) {
+            Abort("cert node budget");
+          }
+        }
+        n.UndoMove();
+        if (ok) {
+          set_[mark].choice = i;
+          ++hint_hist_[3];
+          return true;
+        }
+        if (aborted_) {
+          return false;
+        }
+      }
+    }
+    Rollback(mark);
+    return false;
+  }
+
+  void Abort(const std::string& why) {
+    if (!aborted_) {
+      aborted_ = true;
+      abort_reason_ = why;
+    }
+  }
+
+  /// 検査器の Replay::no_mate と同じ幅優先の順に添字を書く
+  void Emit(Position& root, bool root_is_or, CertificateResult& out) {
+    std::vector<std::uint32_t> choices;
+    std::vector<std::string> queue;
+    std::unordered_set<std::string> seen;
+    auto reply_of = [&](Position& d, std::string& next) {
+      const auto i = set_.at(member_.at(KeyOf(false, d))).choice;
+      choices.push_back(i);
+      const auto replies = OrderedLegal(d);
+      StateInfo si;
+      d.do_move(replies[i], si);
+      next = d.sfen(1);
+      d.undo_move(replies[i]);
+    };
+    std::string first;
+    if (root_is_or) {
+      first = root.sfen(1);
+    } else {
+      reply_of(root, first);
+    }
+    queue.push_back(first);
+    seen.insert(first);
+    for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+      Position pos;
+      StateInfo si0;
+      pos.set(queue[qi], &si0, Threads.main());
+      for (const auto m : OrderedChecks(pos)) {
+        StateInfo si1;
+        pos.do_move(m, si1);
+        std::string next;
+        reply_of(pos, next);
+        pos.undo_move(m);
+        if (seen.insert(next).second) {
+          queue.push_back(next);
+        }
+      }
+    }
+    out.kind = "nm2";
+    out.positions = queue.size();
+    out.choices = choices.size();
+    out.certificate = EncodeCertificate("nm2", choices, out.bytes);
+    out.built = true;
+  }
+
+  tt::TranspositionTable& tt_;
+  Color attacker_;
+  std::uint64_t step_limit_;
+  std::function<NodeState(Position&)> oracle_;
+  std::uint64_t steps_{0};
+  std::uint32_t max_depth_{0};
+  bool aborted_{false};
+  std::string abort_reason_;
+  std::vector<Entry> set_;
+  std::unordered_map<std::string, std::uint32_t> member_;
+  std::uint64_t attack_members_{0};
+  std::uint64_t hint_hist_[4]{};
+  std::uint64_t oracle_calls_{0};
+  std::uint64_t oracle_hits_{0};
+  std::uint64_t oracle_unknown_{0};
+};
+
+/// 閉集合（nm2）を探す（深さ優先で見つからなかったときの二の手）。攻め方の局面のグラフを幅優先で広げ、各王手には応手を 1 つ選ぶ（安全ゲームの
+/// 最大不動点）。王手のどの応手も詰み（応手が無い、置換表に詰みの証明がある、悪い局面へ行く）になった
+/// 局面は悪い局面とし、それを選んでいた親の王手は応手を選び直す。残った局面が閉集合。
+/// 置換表は応手の順を決めるヒントにだけ使う（検査器はそれを信じない）。
+class NoMateBfsBuilder {
+ public:
+  NoMateBfsBuilder(tt::TranspositionTable& tt,
                 Color attacker,
                 std::uint64_t step_limit,
                 std::uint64_t position_limit,
@@ -454,6 +748,7 @@ class NoMateBuilder {
   std::function<bool()> oracle_exhausted_;
 };
 
+
 /// 詰みの証明（m1）を探す。攻め方の局面では置換表の詰みの長さの短い王手から、防御局面では全部の応手。
 /// 置換表に詰みの印が無い攻め方の局面は、KomoringHeights で探索し直す（`research`）。
 class MateBuilder {
@@ -625,7 +920,8 @@ CertificateResult KomoringHeights::BuildCertificate(const Position& root,
                                                     bool is_root_or_node,
                                                     NodeState state,
                                                     std::uint64_t node_budget,
-                                                    std::uint64_t step_limit) {
+                                                    std::uint64_t step_limit,
+                                                    std::uint64_t oracle_budget) {
   CertificateResult result;
   auto& pos = const_cast<Position&>(root);
   Node node{pos, is_root_or_node};
@@ -650,32 +946,54 @@ CertificateResult KomoringHeights::BuildCertificate(const Position& root,
     }
   } else if (state == NodeState::kDisproven || state == NodeState::kRepetition) {
     const auto nodes_before = monitor_.MoveCount();
-    const auto oracle_nodes = std::max<std::uint64_t>(option_.nodes_limit == std::numeric_limits<std::uint64_t>::max()
-                                                          ? 2000000
-                                                          : option_.nodes_limit / 4,
-                                                      1000000);
+    const auto oracle_nodes = oracle_budget;
     const auto total_limit =
         node_budget == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes_before + node_budget;
     monitor_.NewSearch(tt_.Capacity(), std::numeric_limits<std::uint64_t>::max(), total_limit,
                        option_.exact_nodes_limit);
-    auto oracle = [this, oracle_nodes, total_limit](Position& p) {
+    std::uint64_t phase_limit = total_limit;
+    auto oracle = [this, oracle_nodes, &phase_limit](Position& p) {
       // 攻め方の局面 p は不詰か。置換表を残したまま根として探索する（1 問あたり oracle_nodes まで）。
       const auto now = monitor_.MoveCount();
-      if (now >= total_limit) {
+      if (now >= phase_limit) {
         return NodeState::kUnknown;
       }
-      monitor_.SetMoveLimit(std::min(total_limit, now + oracle_nodes));
+      monitor_.SetMoveLimit(std::min(phase_limit, now + oracle_nodes));
       Node n{p, true};
       expansion_list_[tl_thread_id].Emplace(tt_, n, kDepthMaxMateLen, true, BitSet64::Full(), 1);
       std::uint32_t inc_flag = 0;
       const auto r = SearchImpl(n, kInfinitePnDn, kInfinitePnDn, kDepthMaxMateLen, inc_flag);
       expansion_list_[tl_thread_id].Pop();
-      monitor_.SetMoveLimit(total_limit);
+      monitor_.SetMoveLimit(phase_limit);
       return r.GetNodeState();
     };
-    NoMateBuilder builder{tt_, node.OrColor(), step_limit, step_limit, oracle};
-    builder.oracle_exhausted_ = [this, total_limit]() { return monitor_.MoveCount() >= total_limit; };
-    builder.Build(pos, is_root_or_node, result);
+    // まず TSUME の Checker と同じ形の深さ優先（予算の半分まで）、だめなら幅優先の不動点（残り全部）
+    const auto dfs_limit = total_limit == std::numeric_limits<std::uint64_t>::max()
+                               ? total_limit
+                               : nodes_before + (total_limit - nodes_before) / 2;
+    phase_limit = dfs_limit;
+    monitor_.SetMoveLimit(dfs_limit);
+    NoMateBuilder builder{tt_, node.OrColor(), step_limit, oracle};
+    builder.oracle_exhausted_ = [this, dfs_limit]() { return monitor_.MoveCount() >= dfs_limit; };
+    builder.Build(node, result);
+    if (!result.built) {
+      const auto first_reason = result.reason;
+      const auto first_steps = result.steps;
+      phase_limit = total_limit;
+      monitor_.SetMoveLimit(total_limit);
+      CertificateResult second;
+      NoMateBfsBuilder bfs{tt_, node.OrColor(), step_limit, step_limit, oracle};
+      bfs.oracle_exhausted_ = [this, total_limit]() { return monitor_.MoveCount() >= total_limit; };
+      bfs.Build(pos, is_root_or_node, second);
+      second.steps += first_steps;
+      if (!second.built) {
+        second.reason = "dfs: " + first_reason + "; bfs: " + second.reason;
+      }
+      result = second;
+      result.method = "bfs";
+    } else {
+      result.method = "dfs";
+    }
     result.search_nodes = monitor_.MoveCount() - nodes_before;
     if (result.kind.empty()) {
       result.kind = "nm2";

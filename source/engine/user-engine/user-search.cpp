@@ -26,6 +26,7 @@ bool g_batch_mode = false;
 bool g_cert_mode = false;
 std::uint64_t g_cert_nodes = 0;
 std::uint64_t g_cert_steps = 0;
+std::uint64_t g_cert_oracle = 0;
 komori::CertificateResult g_cert_result;
 double g_cert_ms = 0;
 
@@ -157,7 +158,8 @@ void Thread::search() {
     g_search_result = result;
     if (g_cert_mode && Threads.size() == 1) {
       const auto t0 = std::chrono::steady_clock::now();
-      g_cert_result = g_searcher.BuildCertificate(rootPos, IsPosOrNode(rootPos), result, g_cert_nodes, g_cert_steps);
+      g_cert_result = g_searcher.BuildCertificate(rootPos, IsPosOrNode(rootPos), result, g_cert_nodes, g_cert_steps,
+                                                   g_cert_oracle);
       g_cert_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
   }
@@ -167,7 +169,7 @@ void Thread::search() {
 // TSUME fork: batch mode
 //
 //   tsume-batch [hash=<MB>] [nodes=<default budget>] [post=None|UpperBound|Full] [in=<path>] [out=<path>]
-//               [cert=0|1] [certnodes=<extra nodes for m1>] [certsteps=<builder steps>]
+//               [cert=0|1] [certnodes=<extra nodes>] [certsteps=<builder steps>] [certoracle=<nodes per nm2 query>]
 //
 // Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
 // line "end". Each question is searched with 1 thread, an exact node limit, and a cleared transposition table, so the
@@ -302,6 +304,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   bool cert_default = false;
   std::uint64_t cert_nodes = 10000000;
   std::uint64_t cert_steps = 1000000;
+  std::uint64_t cert_oracle = 200000;
   std::string arg;
   while (is >> arg) {
     const auto eq = arg.find('=');
@@ -326,6 +329,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       cert_nodes = std::stoull(val);
     } else if (key == "certsteps") {
       cert_steps = std::stoull(val);
+    } else if (key == "certoracle") {
+      cert_oracle = std::stoull(val);
     }
   }
 
@@ -397,6 +402,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     g_cert_mode = cert;
     g_cert_nodes = cert_nodes;
     g_cert_steps = cert_steps;
+    g_cert_oracle = cert_oracle;
     g_cert_result = komori::CertificateResult{};
     g_cert_ms = 0;
 
@@ -442,6 +448,9 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
         os << ",\"certificate\":" << komori::tjson::Quote(c.certificate);
       } else {
         os << ",\"reason\":" << komori::tjson::Quote(c.reason);
+      }
+      if (!c.method.empty()) {
+        os << ",\"method\":\"" << c.method << "\"";
       }
       os << ",\"positions\":" << c.positions << ",\"choices\":" << c.choices << ",\"bytes\":" << c.bytes
          << ",\"steps\":" << c.steps << ",\"searchNodes\":" << c.search_nodes << ",\"maxDepth\":" << c.max_depth

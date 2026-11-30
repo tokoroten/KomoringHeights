@@ -39,6 +39,7 @@ struct CertificateResult {
   std::uint64_t search_nodes{0};  ///< 組み立て中に追加で探索したノード数（m1 の補いの探索）
   std::uint32_t max_depth{0};     ///< 組み立てで達した最大の手数（根から）
   std::string reason;             ///< できなかった理由
+  std::string method;             ///< nm2 の組み立て方（"dfs" / "bfs"）
 };
 
 /// LEB128 varint + base64url（パディングなし）で `<tag>.<body>` を作る

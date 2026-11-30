@@ -76,13 +76,15 @@ class KomoringHeights {
    * @param state Search() の答え
    * @param node_budget 詰みの証明の補いの探索に使ってよいノード数（0 は上限なし）
    * @param step_limit 組み立てで展開する攻め方の局面の上限
+   * @param oracle_budget nm2 で、置換表に印の無い局面を KomoringHeights に聞くときの 1 回あたりのノード数
    * @pre Search() の直後に、同じスレッド（tl_thread_id == 0、1 スレッド）から呼ぶ
    */
   CertificateResult BuildCertificate(const Position& n,
                                      bool is_root_or_node,
                                      NodeState state,
                                      std::uint64_t node_budget,
-                                     std::uint64_t step_limit);
+                                     std::uint64_t step_limit,
+                                     std::uint64_t oracle_budget);
 
  private:
   /**
