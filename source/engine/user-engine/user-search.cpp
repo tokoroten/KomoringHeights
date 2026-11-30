@@ -197,7 +197,8 @@ void Thread::search() {
 namespace {
 /// 根 `root` から `pv` を並べて、どの手も合法で、詰み（rule_f2 なら無駄合だけの局面も詰み）で終わるか
 bool IsCompleteMatePv(const Position& root, const std::vector<Move>& pv, bool root_or, bool rule_f2) {
-  if (pv.empty() || pv.size() % 2 != (root_or ? 1U : 0U)) {
+  // 玉方の根がすでに詰んでいれば、手順は空（0 手詰）
+  if (pv.size() % 2 != (root_or ? 1U : 0U)) {
     return false;
   }
   Position p;
@@ -345,10 +346,18 @@ std::optional<std::string> BatchParse(const std::string& line,
   if (!komori::tjson::ParseObject(line, obj)) {
     return std::string{"bad json"};
   }
-  if (obj.count("id")) {
-    id = obj["id"];
-  } else if (obj.count("qid")) {
-    id = obj["qid"];
+  {
+    // id はそのまま返すので、文字列（引用し直す）か数・true・false・null だけ受け付ける
+    const std::string raw = obj.count("id") ? obj["id"] : obj.count("qid") ? obj["qid"] : std::string{};
+    if (!raw.empty()) {
+      if (raw.front() == '"') {
+        id = komori::tjson::Quote(*komori::tjson::DecodeString(raw));
+      } else if (komori::tjson::IsScalar(raw)) {
+        id = raw;
+      } else {
+        return std::string{"bad id (string, number, true, false or null)"};
+      }
+    }
   }
   if (obj.count("nodes")) {
     const auto v = komori::tjson::DecodeUint(obj["nodes"]);

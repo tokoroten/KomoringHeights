@@ -72,7 +72,7 @@ void MakeHeap(It first, It last, Comp& comp) {
   }
   std::ptrdiff_t parent = (len - 2) / 2;
   while (true) {
-    auto value = std::move(*(first + parent));
+    typename std::iterator_traits<It>::value_type value = std::move(*(first + parent));
     AdjustHeap(first, parent, len, std::move(value), comp);
     if (parent == 0) {
       return;
@@ -86,14 +86,14 @@ void HeapSelectAndSort(It first, It middle, It last, Comp& comp) {
   MakeHeap(first, middle, comp);
   for (It i = middle; i < last; ++i) {
     if (comp(*i, *first)) {
-      auto value = std::move(*i);
+      typename std::iterator_traits<It>::value_type value = std::move(*i);
       *i = std::move(*first);
       AdjustHeap(first, 0, middle - first, std::move(value), comp);
     }
   }
   while (middle - first > 1) {
     --middle;
-    auto value = std::move(*middle);
+    typename std::iterator_traits<It>::value_type value = std::move(*middle);
     *middle = std::move(*first);
     AdjustHeap(first, 0, middle - first, std::move(value), comp);
   }
@@ -155,7 +155,7 @@ void IntrosortLoop(It first, It last, std::ptrdiff_t depth_limit, Comp& comp) {
 
 template <typename It, typename Comp>
 void UnguardedLinearInsert(It last, Comp& comp) {
-  auto value = std::move(*last);
+  typename std::iterator_traits<It>::value_type value = std::move(*last);
   It next = last;
   --next;
   while (comp(value, *next)) {
@@ -173,7 +173,7 @@ void InsertionSort(It first, It last, Comp& comp) {
   }
   for (It i = first + 1; i != last; ++i) {
     if (comp(*i, *first)) {
-      auto value = std::move(*i);
+      typename std::iterator_traits<It>::value_type value = std::move(*i);
       std::move_backward(first, i, i + 1);
       *first = std::move(value);
     } else {

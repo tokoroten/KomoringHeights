@@ -75,7 +75,49 @@ inline std::size_t SkipValue(const std::string& s, std::size_t i) {
   return i;
 }
 
-/// 1 行の JSON オブジェクトを、キー → 値の生の文字列に分ける。失敗なら false。
+inline std::optional<std::string> DecodeString(const std::string& raw);
+
+/// 引用符で囲まない値（数・true・false・null）として正しいか
+inline bool IsScalar(const std::string& v) {
+  if (v == "true" || v == "false" || v == "null") {
+    return true;
+  }
+  std::size_t i = 0;
+  const auto digits = [&]() {
+    const auto start = i;
+    while (i < v.size() && v[i] >= '0' && v[i] <= '9') {
+      ++i;
+    }
+    return i > start;
+  };
+  if (i < v.size() && v[i] == '-') {
+    ++i;
+  }
+  if (i < v.size() && v[i] == '0') {
+    ++i;
+  } else if (!digits()) {
+    return false;
+  }
+  if (i < v.size() && v[i] == '.') {
+    ++i;
+    if (!digits()) {
+      return false;
+    }
+  }
+  if (i < v.size() && (v[i] == 'e' || v[i] == 'E')) {
+    ++i;
+    if (i < v.size() && (v[i] == '+' || v[i] == '-')) {
+      ++i;
+    }
+    if (!digits()) {
+      return false;
+    }
+  }
+  return i == v.size();
+}
+
+/// 1 行の JSON オブジェクトを、キー（復号したもの）→ 値の生の文字列に分ける。失敗なら false。
+/// キーの重複、復号できないキー、数・true・false・null でない裸の値は失敗とする。
 inline bool ParseObject(const std::string& s, std::map<std::string, std::string>& out) {
   std::size_t i = 0;
   SkipWs(s, i);
@@ -96,7 +138,11 @@ inline bool ParseObject(const std::string& s, std::map<std::string, std::string>
     if (kend == std::string::npos) {
       return false;
     }
-    const std::string key = s.substr(i + 1, kend - i - 2);
+    const auto key_opt = DecodeString(s.substr(i, kend - i));
+    if (!key_opt || out.count(*key_opt)) {
+      return false;
+    }
+    const std::string key = *key_opt;
     i = kend;
     SkipWs(s, i);
     if (i >= s.size() || s[i] != ':') {
@@ -108,7 +154,14 @@ inline bool ParseObject(const std::string& s, std::map<std::string, std::string>
     if (vend == std::string::npos || vend == i) {
       return false;
     }
-    out[key] = s.substr(i, vend - i);
+    const std::string value = s.substr(i, vend - i);
+    if (value.front() != '"' && value.front() != '{' && value.front() != '[' && !IsScalar(value)) {
+      return false;
+    }
+    if (value.front() == '"' && !DecodeString(value)) {
+      return false;
+    }
+    out[key] = value;
     i = vend;
     SkipWs(s, i);
     if (i < s.size() && s[i] == ',') {

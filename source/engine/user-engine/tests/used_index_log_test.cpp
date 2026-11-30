@@ -12,6 +12,7 @@ using komori::tt::UsedIndexLog;
 
 TEST(UsedIndexLogTest, OverflowUntilReset) {
   UsedIndexLog log;
+  log.SetEnabled(true);
   log.SetLimit(2, 16);
   EXPECT_FALSE(log.Usable());
   log.Add(3);
@@ -33,6 +34,7 @@ TEST(UsedIndexLogTest, OverflowUntilReset) {
 TEST(UsedIndexLogTest, TableTooLargeForIndices) {
   // 添字は 32 ビットで覚えるので、2^32 を超える表では使わない（常に表全体を走査する）
   UsedIndexLog log;
+  log.SetEnabled(true);
   log.SetLimit(10, (std::size_t{1} << 32) + 1);
   log.Reset();
   EXPECT_FALSE(log.Usable());
@@ -45,6 +47,7 @@ TEST(UsedIndexLogTest, TableTooLargeForIndices) {
 TEST(UsedIndexLogTest, IndexOutOfRange) {
   // 32 ビットに入らない添字が来たら、切り詰めずにあふれとする
   UsedIndexLog log;
+  log.SetEnabled(true);
   log.SetLimit(10, std::size_t{1} << 32);
   log.Reset();
   log.Add(3);
@@ -56,6 +59,7 @@ TEST(UsedIndexLogTest, IndexOutOfRange) {
 
 TEST(UsedIndexLogTest, Overflow) {
   UsedIndexLog log;
+  log.SetEnabled(true);
   log.SetLimit(10, 80);
   log.Reset();
   log.Add(1);
@@ -189,5 +193,44 @@ TEST(RegularTableUsedEntryLogTest, ClearAfterGarbageCollection) {
     CreateEntry(tt, key * 0x0123'4567'89ab'cdefULL);
   }
   tt.Clear();
+  EXPECT_TRUE(AllNull(tt));
+}
+
+TEST(UsedIndexLogTest, DisabledNeverRecords) {
+  // 使わないあいだは常にあふれていて、何も書かない（多スレッドの探索から呼ばれてもよい）
+  UsedIndexLog log;
+  log.SetLimit(10, 80);
+  log.Reset();
+  EXPECT_FALSE(log.Usable());
+  log.Add(3);
+  EXPECT_TRUE(log.Indices().empty());
+  EXPECT_EQ(log.Indices().capacity(), 0);
+
+  log.SetEnabled(true);
+  EXPECT_GE(log.Indices().capacity(), 10);  // 上限まで先に確保する
+  log.Reset();
+  log.Add(3);
+  EXPECT_TRUE(log.Usable());
+  EXPECT_EQ(log.Indices().size(), 1);
+}
+
+TEST(RegularTableUsedEntryLogTest, PointerMadeBeforeEnabling) {
+  RegularTable tt;
+  tt.Resize(800);
+  tt.Clear();
+  const Key key = 0x0123'4567'89ab'cdefULL;
+  // 記録を使う前に作ったポインタ（探索の Query が持つもの）
+  auto ptr = tt.PointerOf(key);
+
+  tt.SetUsedEntryLog(true);
+  tt.Clear();  // 表全体を消す（記録はここから）
+  for (auto itr = ptr;; ++itr) {
+    if (itr->IsNull()) {
+      itr->Init(key, HAND_ZERO);
+      itr.NoteUsed();
+      break;
+    }
+  }
+  tt.Clear();  // 覚えたエントリだけを消す。古いポインタで作ったエントリも覚えている
   EXPECT_TRUE(AllNull(tt));
 }

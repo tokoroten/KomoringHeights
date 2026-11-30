@@ -11,8 +11,8 @@
 #include <vector>
 
 #include "ttentry.hpp"
-#include "used_index_log.hpp"
 #include "typedefs.hpp"
+#include "used_index_log.hpp"
 
 namespace komori::tt {
 /// TSUME fork: CollectGarbage() を呼んだ回数（tsume-batch が問いごとに出す）
@@ -98,9 +98,9 @@ class CircularEntryPointer {
   constexpr Entry* data() const noexcept { return curr_ptr_; }
 
  private:
-  Entry* curr_ptr_;   ///< 現在指している位置
-  Entry* begin_ptr_;  ///< 区間の先頭
-  Entry* end_ptr_;    ///< 区間の末尾
+  Entry* curr_ptr_;                  ///< 現在指している位置
+  Entry* begin_ptr_;                 ///< 区間の先頭
+  Entry* end_ptr_;                   ///< 区間の末尾
   UsedIndexLog* used_log_{nullptr};  ///< 使い始めたエントリを覚えるログ（無効なら nullptr）
 };
 
@@ -203,7 +203,7 @@ class RegularTable {
    */
   void SetUsedEntryLog(bool enable) {
     use_used_log_ = enable;
-    used_log_.Overflow();
+    used_log_.SetEnabled(enable);
   }
 
   /**
@@ -222,7 +222,9 @@ class RegularTable {
     const Key hash_low = board_key & Key{0xffff'ffffULL};
     auto idx = (hash_low * entries_.size()) >> 32;
     auto data = entries_.data();
-    return {data + idx, data, data + entries_.size(), use_used_log_ ? &used_log_ : nullptr};
+    // 記録を使わないときも渡す（そのあいだ記録は常にあふれていて何も書かない）。記録を使い始める前に作った
+    // ポインタも、使い始めたあとは書くようにするため
+    return {data + idx, data, data + entries_.size(), &used_log_};
   }
 
   /**

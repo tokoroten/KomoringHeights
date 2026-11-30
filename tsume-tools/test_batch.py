@@ -20,6 +20,8 @@ Checks
      (a promoting capture outside the promotion zone) keeps its 2-ply mate.
   8. threads=2: no verdict contradicts 1 thread; certificates are refused.
   9. Bad arguments stop the batch with a message; bad lines (escape, board, number overflow, rulef) answer "error".
+ 9b. Escaped keys are decoded ("mo\\u0076es" is "moves"); duplicate keys, bare ids other than numbers / true /
+     false / null, 10-rank boards and 2^64 nodes are errors.
  10. Small budgets (1..200 nodes) never answer against the full search, and every mate PV is complete (replayed
      from the root to a mate). post=Full is accepted as MinLength; mateLenMinimal is reported with MinLength.
 Runs the engine at BELOW_NORMAL priority without a console window.
@@ -198,9 +200,18 @@ def main():
              '{"id": "board", "sfen": "8k/9/9/9/9/9/9/9 b G 1"}',
              '{"id": "big", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "nodes": 99999999999999999999999}',
              '{"id": "rulef", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "rulef": 1}',
-             '{"id": "ok", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}']
+             '{"id": "ten", "sfen": "9/9/9/9/9/9/9/9/9/9/K b - 1"}',
+             '{"id": "wrap", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "nodes": 18446744073709551616}',
+             '{"id": oops, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}',
+             '{"id": [1], "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}',
+             '{"id": "dup", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}',
+             '{"id": "ok", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}',
+             # an escaped key is the same key: "mo\\u0076es" is "moves", so the root is after G*1b (mate in 0)
+             r'{"id": "esc\u0041", "sfen": "8k/9/9/7N1/9/9/9/9/9 b G 1", "mo\u0076es": ["G*1b"]}']
     re_ = run_batch(binary, lines, hash_mb)
-    line_ok = [r['verdict'] for r in re_] == ['error'] * 4 + ['nomate']
+    esc = re_[-1]
+    line_ok = [r['verdict'] for r in re_[:-1]] == ['error'] * 9 + ['nomate'] and esc['id'] == 'escA' and \
+        esc['verdict'] == 'mate' and esc['mateLen'] == 0 and not esc['rootOr']
     ok = arg_ok and line_ok
     print(f'9. input errors: arguments {arg_ok}, lines {[(r["id"], r.get("error", r["verdict"])) for r in re_]}',
           'ok' if ok else 'FAIL')
