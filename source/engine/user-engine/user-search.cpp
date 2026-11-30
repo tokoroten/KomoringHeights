@@ -1,5 +1,14 @@
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <sstream>
+
+#include "../../usi.h"
 #include "komoring_heights.hpp"
 #include "path_keys.hpp"
+#include "tsume_json.hpp"
 #include "thread_initialization.hpp"
 #include "typedefs.hpp"
 
@@ -11,6 +20,8 @@ komori::EngineOption g_option;
 std::atomic_bool g_path_key_init_flag;
 
 komori::NodeState g_search_result = komori::NodeState::kUnknown;
+/// TSUME fork: まとめ流しの最中は USI の結果行を出さない
+bool g_batch_mode = false;
 
 /// 局面が OR node っぽいかどうかを調べる。困ったら OR node として処理する。
 bool IsPosOrNode(const Position& root_pos) {
@@ -36,6 +47,9 @@ enum class LoseKind {
 };
 
 void PrintResult(bool is_mate_search, LoseKind kind, const std::string& pv_moves = "resign") {
+  if (g_batch_mode) {
+    return;
+  }
   if (is_mate_search) {
     switch (kind) {
       case LoseKind::kTimeout:
@@ -115,7 +129,7 @@ void MainThread::search() {
     }
   }
 
-  if (Search::Limits.mate == 0) {
+  if (Search::Limits.mate == 0 && !g_batch_mode) {
     // "go infinite"に対してはstopが送られてくるまで待つ。
     while (!Threads.stop && Search::Limits.infinite) {
       Tools::sleep(1);
@@ -137,5 +151,253 @@ void Thread::search() {
     g_search_result = result;
   }
 }
+
+// ---------------------------------------------------------------------------
+// TSUME fork: batch mode
+//
+//   tsume-batch [hash=<MB>] [nodes=<default budget>] [post=None|UpperBound|Full] [in=<path>] [out=<path>]
+//
+// Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
+// line "end". Each question is searched with 1 thread, an exact node limit, and a cleared transposition table, so the
+// answer depends only on the question (and the hash size).
+//
+// Input fields : "id" (any JSON value, echoed; "qid" also accepted), "sfen" + optional "moves" (array of USI moves)
+//                or "position" (the USI position command without the word "position"), optional "nodes"
+//                (budget, 0 = unlimited).
+// Output fields: "id", "verdict" ("mate" | "nomate" | "unknown" | "error"), "state" (root NodeState), "nodes",
+//                "rootOr", "mateLen" and "pv" (mate only), "ms" (wall time, not deterministic), "error".
+// ---------------------------------------------------------------------------
+namespace {
+std::string BatchStateName(komori::NodeState s) {
+  switch (s) {
+    case komori::NodeState::kProven:
+      return "proven";
+    case komori::NodeState::kDisproven:
+      return "disproven";
+    case komori::NodeState::kRepetition:
+      return "repetition";
+    default:
+      return "unknown";
+  }
+}
+
+/// sfen と手から局面を作る。失敗したら理由を返す。
+std::optional<std::string> BatchSetPosition(Position& pos,
+                                            StateListPtr& states,
+                                            const std::string& sfen,
+                                            const std::vector<std::string>& moves) {
+  std::istringstream fields(sfen);
+  std::string f;
+  int nf = 0;
+  while (fields >> f) {
+    ++nf;
+  }
+  if (nf < 3) {
+    return std::string{"bad sfen"};
+  }
+  states = StateListPtr(new StateList(1));
+  pos.set(sfen, &states->back(), Threads.main());
+  for (const auto& token : moves) {
+    const Move m = USI::to_move(pos, token);
+    if (m == MOVE_NONE || m == MOVE_NULL || m == MOVE_RESIGN || m == MOVE_WIN) {
+      return "illegal move " + token;
+    }
+    states->emplace_back();
+    pos.do_move(m, states->back());
+  }
+  Threads.main()->game_root_sfen = sfen;
+  Threads.main()->moves_from_game_root.clear();
+  return std::nullopt;
+}
+
+/// 1 行の問いを読む。失敗したら理由を返す。
+std::optional<std::string> BatchParse(const std::string& line,
+                                      std::string& id,
+                                      std::string& sfen,
+                                      std::vector<std::string>& moves,
+                                      std::uint64_t& nodes) {
+  std::map<std::string, std::string> obj;
+  if (!komori::tjson::ParseObject(line, obj)) {
+    return std::string{"bad json"};
+  }
+  if (obj.count("id")) {
+    id = obj["id"];
+  } else if (obj.count("qid")) {
+    id = obj["qid"];
+  }
+  if (obj.count("nodes")) {
+    const auto v = komori::tjson::DecodeUint(obj["nodes"]);
+    if (!v) {
+      return std::string{"bad nodes"};
+    }
+    nodes = *v;
+  }
+  if (obj.count("sfen")) {
+    const auto v = komori::tjson::DecodeString(obj["sfen"]);
+    if (!v) {
+      return std::string{"bad sfen"};
+    }
+    sfen = *v;
+    if (obj.count("moves")) {
+      const auto mv = komori::tjson::DecodeStringArray(obj["moves"]);
+      if (!mv) {
+        return std::string{"bad moves"};
+      }
+      moves = *mv;
+    }
+    return std::nullopt;
+  }
+  if (obj.count("position")) {
+    const auto v = komori::tjson::DecodeString(obj["position"]);
+    if (!v) {
+      return std::string{"bad position"};
+    }
+    std::istringstream ps(*v);
+    std::string token;
+    ps >> token;
+    if (token == "startpos") {
+      sfen = SFEN_HIRATE;
+      ps >> token;  // "moves"
+    } else {
+      if (token != "sfen") {
+        sfen += token + " ";
+      }
+      while (ps >> token && token != "moves") {
+        sfen += token + " ";
+      }
+    }
+    while (ps >> token) {
+      moves.push_back(token);
+    }
+    return std::nullopt;
+  }
+  return std::string{"no sfen"};
+}
+}  // namespace
+
+void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states) {
+  std::uint64_t hash_mb = 1024;
+  std::uint64_t default_nodes = 0;
+  std::string post = "None";
+  std::string in_path;
+  std::string out_path;
+  std::string arg;
+  while (is >> arg) {
+    const auto eq = arg.find('=');
+    if (eq == std::string::npos) {
+      continue;
+    }
+    const auto key = arg.substr(0, eq);
+    const auto val = arg.substr(eq + 1);
+    if (key == "hash") {
+      hash_mb = std::stoull(val);
+    } else if (key == "nodes") {
+      default_nodes = std::stoull(val);
+    } else if (key == "post") {
+      post = val;
+    } else if (key == "in") {
+      in_path = val;
+    } else if (key == "out") {
+      out_path = val;
+    }
+  }
+
+  Options["Threads"] = std::string("1");
+  Options["USI_Hash"] = std::to_string(hash_mb);
+  Options["PvInterval"] = std::string("0");
+  Options["PostSearchLevel"] = post;
+  Options["NodesLimit"] = std::string("0");
+  Options["ExactNodesLimit"] = std::string("true");
+  is_ready();
+  g_option.silent = true;
+  g_option.exact_nodes_limit = true;
+
+  std::ifstream in_file;
+  std::ofstream out_file;
+  std::istream* in = &std::cin;
+  std::ostream* out = &std::cout;
+  if (!in_path.empty()) {
+    in_file.open(in_path);
+    if (!in_file) {
+      sync_cout << "info string error: cannot open " << in_path << sync_endl;
+      return;
+    }
+    in = &in_file;
+  }
+  if (!out_path.empty()) {
+    out_file.open(out_path);
+    if (!out_file) {
+      sync_cout << "info string error: cannot open " << out_path << sync_endl;
+      return;
+    }
+    out = &out_file;
+  }
+
+  g_batch_mode = true;
+  std::string line;
+  while (std::getline(*in, line)) {
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    if (line == "end") {
+      break;
+    }
+    if (line.find_first_not_of(" \t") == std::string::npos) {
+      continue;
+    }
+
+    std::string id = "null";
+    std::string sfen;
+    std::vector<std::string> moves;
+    std::uint64_t nodes = default_nodes;
+    auto error = BatchParse(line, id, sfen, moves, nodes);
+    if (!error) {
+      error = BatchSetPosition(pos, states, sfen, moves);
+    }
+    if (error) {
+      *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":" << komori::tjson::Quote(*error) << "}"
+           << std::endl;
+      continue;
+    }
+
+    const bool root_or = IsPosOrNode(pos);
+    g_option.nodes_limit = nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes;
+    g_searcher.SetOption(g_option);
+    g_searcher.Clear();
+    g_search_result = komori::NodeState::kUnknown;
+
+    Search::LimitsType limits;
+    limits.mate = INT32_MAX;
+    const auto t0 = std::chrono::steady_clock::now();
+    Threads.start_thinking(pos, states, limits);
+    Threads.main()->wait_for_search_finished();
+    const auto t1 = std::chrono::steady_clock::now();
+
+    const auto state = g_search_result;
+    const auto searched = Threads.nodes_searched();
+    std::string verdict = "unknown";
+    if (state == komori::NodeState::kProven) {
+      verdict = "mate";
+    } else if (state == komori::NodeState::kDisproven || state == komori::NodeState::kRepetition) {
+      verdict = "nomate";
+    }
+
+    std::ostringstream os;
+    os << "{\"id\":" << id << ",\"verdict\":\"" << verdict << "\",\"state\":\"" << BatchStateName(state)
+       << "\",\"nodes\":" << searched << ",\"rootOr\":" << (root_or ? "true" : "false");
+    if (state == komori::NodeState::kProven) {
+      const auto& best = g_searcher.BestMoves();
+      os << ",\"mateLen\":" << best.size() << ",\"pv\":[";
+      for (std::size_t i = 0; i < best.size(); ++i) {
+        os << (i ? "," : "") << "\"" << USI::move(best[i]) << "\"";
+      }
+      os << "]";
+    }
+    os << ",\"ms\":" << std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count() << "}";
+    *out << os.str() << std::endl;
+  }
+  g_batch_mode = false;
+}
+
 
 #endif  // USER_ENGINE

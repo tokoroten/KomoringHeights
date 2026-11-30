@@ -145,7 +145,7 @@ void KomoringHeights::NewSearch(const Position& n, bool is_root_or_node) {
   const Node node{nn, is_root_or_node};
 
   tt_.NewSearch();
-  monitor_.NewSearch(tt_.Capacity(), option_.pv_interval, option_.nodes_limit);
+  monitor_.NewSearch(tt_.Capacity(), option_.pv_interval, option_.nodes_limit, option_.exact_nodes_limit);
   best_moves_.clear();
   score_ = Score{};
   pv_list_.NewSearch(node);

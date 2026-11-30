@@ -61,6 +61,10 @@ namespace Test
 // USI拡張コマンドで"user"と入力するとこの関数が呼び出される。
 // "user"コマンドの後続に指定されている文字列はisのほうに渡される。
 void user_test(Position& pos, std::istringstream& is);
+#if defined(USER_ENGINE)
+// TSUME fork: batch mode (engine/user-engine/user-search.cpp)
+void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states);
+#endif
 
 #if defined(ENABLE_TEST_CMD)
 	void generate_moves_cmd(Position& pos);
@@ -914,6 +918,9 @@ void USI::loop(int argc, char* argv[])
 #if defined(USER_ENGINE)
 		// ユーザーによる実験用コマンド。user.cppのuser()が呼び出される。
 		else if (token == "user") user_test(pos, is);
+#if defined(USER_ENGINE)
+		else if (token == "tsume-batch") tsume_batch_cmd(pos, is, states);
+#endif
 #endif
 
 		// ベンチコマンド(これは常に使える)

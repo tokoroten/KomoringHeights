@@ -42,7 +42,11 @@ class SearchMonitor {
    * @param pv_interval PV出力の間隔[ms]
    * @param move_limit 探索局面数の上限
    */
-  void NewSearch(std::uint64_t tt_capacity, std::uint64_t pv_interval, std::uint64_t move_limit) {
+  void NewSearch(std::uint64_t tt_capacity,
+                 std::uint64_t pv_interval,
+                 std::uint64_t move_limit,
+                 bool exact_move_limit = false) {
+    exact_move_limit_ = exact_move_limit;
     start_time_ = std::chrono::steady_clock::now();
     max_depth_ = 0;
 
@@ -135,6 +139,13 @@ class SearchMonitor {
     } else if (stop) {
       // tick 状態に関係なく stop_ なら終了。
       return true;
+    } else if (exact_move_limit_) {
+      // TSUME fork: 毎回ノード数を確かめる。時間では止めない（外からの stop だけは受ける）。
+      if (MoveCount() >= move_limit_ || Threads.stop) {
+        stop_.store(true, std::memory_order_release);
+        return true;
+      }
+      return false;
     } else if (!stop_check_.Tick()) {
       return false;
     }
@@ -169,6 +180,7 @@ class SearchMonitor {
   std::size_t hist_idx_;  ///< `tp_hist_` と `mc_hist_` の現在の添字
 
   std::uint64_t move_limit_;               ///< 探索局面数の上限
+  bool exact_move_limit_{false};           ///< 探索局面数の上限を毎回確かめるか（TSUME fork）
   TimePoint time_limit_;                   ///< 探索の時間制限[ms]
   std::uint64_t hashfull_check_interval_;  ///< 置換表使用率をチェックする周期[探索局面数]
   std::uint32_t hashfull_check_skip_;      ///< next_hashfull_check_ のチェックをスキップする回数

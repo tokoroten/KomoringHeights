@@ -1,0 +1,270 @@
+/**
+ * @file tsume_json.hpp
+ *
+ * TSUME fork: a tiny JSON reader/writer for the batch mode (one flat object per line).
+ * Values are kept as raw JSON text; helpers decode strings, integers and arrays of strings.
+ */
+#ifndef KOMORI_TSUME_JSON_HPP_
+#define KOMORI_TSUME_JSON_HPP_
+
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace komori {
+namespace tjson {
+inline void SkipWs(const std::string& s, std::size_t& i) {
+  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
+    ++i;
+  }
+}
+
+/// s[i] が '"' のとき、文字列の終わりの次の位置を返す。失敗なら npos。
+inline std::size_t SkipString(const std::string& s, std::size_t i) {
+  ++i;
+  while (i < s.size()) {
+    if (s[i] == '\\') {
+      i += 2;
+    } else if (s[i] == '"') {
+      return i + 1;
+    } else {
+      ++i;
+    }
+  }
+  return std::string::npos;
+}
+
+/// s[i] から始まる 1 つの値の終わりの次の位置を返す。失敗なら npos。
+inline std::size_t SkipValue(const std::string& s, std::size_t i) {
+  if (i >= s.size()) {
+    return std::string::npos;
+  }
+  if (s[i] == '"') {
+    return SkipString(s, i);
+  }
+  if (s[i] == '{' || s[i] == '[') {
+    int depth = 0;
+    while (i < s.size()) {
+      const char c = s[i];
+      if (c == '"') {
+        i = SkipString(s, i);
+        if (i == std::string::npos) {
+          return i;
+        }
+        continue;
+      }
+      if (c == '{' || c == '[') {
+        ++depth;
+      } else if (c == '}' || c == ']') {
+        if (--depth == 0) {
+          return i + 1;
+        }
+      }
+      ++i;
+    }
+    return std::string::npos;
+  }
+  while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' &&
+         s[i] != '\n') {
+    ++i;
+  }
+  return i;
+}
+
+/// 1 行の JSON オブジェクトを、キー → 値の生の文字列に分ける。失敗なら false。
+inline bool ParseObject(const std::string& s, std::map<std::string, std::string>& out) {
+  std::size_t i = 0;
+  SkipWs(s, i);
+  if (i >= s.size() || s[i] != '{') {
+    return false;
+  }
+  ++i;
+  SkipWs(s, i);
+  if (i < s.size() && s[i] == '}') {
+    return true;
+  }
+  while (i < s.size()) {
+    SkipWs(s, i);
+    if (i >= s.size() || s[i] != '"') {
+      return false;
+    }
+    const auto kend = SkipString(s, i);
+    if (kend == std::string::npos) {
+      return false;
+    }
+    const std::string key = s.substr(i + 1, kend - i - 2);
+    i = kend;
+    SkipWs(s, i);
+    if (i >= s.size() || s[i] != ':') {
+      return false;
+    }
+    ++i;
+    SkipWs(s, i);
+    const auto vend = SkipValue(s, i);
+    if (vend == std::string::npos || vend == i) {
+      return false;
+    }
+    out[key] = s.substr(i, vend - i);
+    i = vend;
+    SkipWs(s, i);
+    if (i < s.size() && s[i] == ',') {
+      ++i;
+      continue;
+    }
+    if (i < s.size() && s[i] == '}') {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+/// 生の JSON 文字列（"..."）を復号する。\uXXXX は ASCII だけ受け付ける。
+inline std::optional<std::string> DecodeString(const std::string& raw) {
+  if (raw.size() < 2 || raw.front() != '"' || raw.back() != '"') {
+    return std::nullopt;
+  }
+  std::string out;
+  for (std::size_t i = 1; i + 1 < raw.size(); ++i) {
+    char c = raw[i];
+    if (c != '\\') {
+      out.push_back(c);
+      continue;
+    }
+    if (++i + 1 > raw.size() - 1) {
+      return std::nullopt;
+    }
+    c = raw[i];
+    switch (c) {
+      case '"':
+      case '\\':
+      case '/':
+        out.push_back(c);
+        break;
+      case 'n':
+        out.push_back('\n');
+        break;
+      case 't':
+        out.push_back('\t');
+        break;
+      case 'r':
+        out.push_back('\r');
+        break;
+      case 'b':
+        out.push_back('\b');
+        break;
+      case 'f':
+        out.push_back('\f');
+        break;
+      case 'u': {
+        if (i + 4 >= raw.size()) {
+          return std::nullopt;
+        }
+        const auto code = std::stoul(raw.substr(i + 1, 4), nullptr, 16);
+        if (code >= 0x80) {
+          return std::nullopt;
+        }
+        out.push_back(static_cast<char>(code));
+        i += 4;
+        break;
+      }
+      default:
+        return std::nullopt;
+    }
+  }
+  return out;
+}
+
+inline std::optional<std::uint64_t> DecodeUint(const std::string& raw) {
+  if (raw.empty()) {
+    return std::nullopt;
+  }
+  std::uint64_t v = 0;
+  for (const char c : raw) {
+    if (c < '0' || c > '9') {
+      return std::nullopt;
+    }
+    v = v * 10 + static_cast<std::uint64_t>(c - '0');
+  }
+  return v;
+}
+
+inline std::optional<std::vector<std::string>> DecodeStringArray(const std::string& raw) {
+  std::vector<std::string> out;
+  std::size_t i = 0;
+  SkipWs(raw, i);
+  if (i >= raw.size() || raw[i] != '[') {
+    return std::nullopt;
+  }
+  ++i;
+  SkipWs(raw, i);
+  if (i < raw.size() && raw[i] == ']') {
+    return out;
+  }
+  while (i < raw.size()) {
+    SkipWs(raw, i);
+    if (i >= raw.size() || raw[i] != '"') {
+      return std::nullopt;
+    }
+    const auto end = SkipString(raw, i);
+    if (end == std::string::npos) {
+      return std::nullopt;
+    }
+    auto str = DecodeString(raw.substr(i, end - i));
+    if (!str) {
+      return std::nullopt;
+    }
+    out.push_back(*str);
+    i = end;
+    SkipWs(raw, i);
+    if (i < raw.size() && raw[i] == ',') {
+      ++i;
+      continue;
+    }
+    if (i < raw.size() && raw[i] == ']') {
+      return out;
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+inline std::string Quote(const std::string& s) {
+  std::string out = "\"";
+  for (const char c : s) {
+    switch (c) {
+      case '"':
+        out += "\\\"";
+        break;
+      case '\\':
+        out += "\\\\";
+        break;
+      case '\n':
+        out += "\\n";
+        break;
+      case '\r':
+        out += "\\r";
+        break;
+      case '\t':
+        out += "\\t";
+        break;
+      default:
+        if (static_cast<unsigned char>(c) < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
+          out += buf;
+        } else {
+          out.push_back(c);
+        }
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+}  // namespace tjson
+}  // namespace komori
+
+#endif  // KOMORI_TSUME_JSON_HPP_
