@@ -180,7 +180,8 @@ void Thread::search() {
 //                or "position" (the USI position command without the word "position"), optional "nodes"
 //                (budget, 0 = unlimited), optional "rulef" (0 or 2: rule F2, futile interpositions are no replies).
 // Output fields: "id", "verdict" ("mate" | "nomate" | "unknown" | "error"), "state" (root NodeState), "nodes",
-//                "rootOr", "mateLen" and "pv" (mate only), "ms" (wall time, not deterministic), "error".
+//                "rootOr", "mateLen" and "pv" (mate only), "gc"/"gcRep" (GC calls of the regular /
+//                repetition table), "clearMs" (TT clear before the question), "ms" (wall time, not deterministic), "error".
 //                With cert=1 (or "cert": true in the question): "cert" = {"kind", "built", "certificate", "positions",
 //                "choices", "bytes", "steps", "searchNodes", "maxDepth", "reason", "ms"} for mate / nomate answers.
 // ---------------------------------------------------------------------------
@@ -412,7 +413,11 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     g_option.rule_f2 = (rulef == 2);
     komori::g_rule_f2.store(g_option.rule_f2);
     g_searcher.SetOption(g_option);
+    const auto tc0 = std::chrono::steady_clock::now();
     g_searcher.Clear();
+    const auto clear_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tc0);
+    komori::tt::g_gc_count_regular.store(0);
+    komori::tt::g_gc_count_repetition.store(0);
     g_search_result = komori::NodeState::kUnknown;
     g_cert_mode = cert;
     g_cert_nodes = cert_nodes;
@@ -474,6 +479,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
          << ",\"steps\":" << c.steps << ",\"searchNodes\":" << c.search_nodes << ",\"maxDepth\":" << c.max_depth
          << ",\"ms\":" << static_cast<std::uint64_t>(g_cert_ms) << "}";
     }
+    os << ",\"gc\":" << komori::tt::g_gc_count_regular.load() << ",\"gcRep\":" << komori::tt::g_gc_count_repetition.load()
+       << ",\"clearMs\":" << clear_ms.count();
     os << ",\"ms\":" << std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count() << "}";
     *out << os.str() << std::endl;
   }

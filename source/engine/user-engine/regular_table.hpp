@@ -5,6 +5,8 @@
 #define KOMORI_REGULAR_TABLE_HPP_
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <shared_mutex>
 #include <vector>
 
@@ -12,6 +14,8 @@
 #include "typedefs.hpp"
 
 namespace komori::tt {
+/// TSUME fork: CollectGarbage() を呼んだ回数（tsume-batch が問いごとに出す）
+inline std::atomic<std::uint64_t> g_gc_count_regular{0};
 /**
  * @brief `[begin_ptr, end_ptr)` の循環配列を指すポインタを管理するクラス。
  *
@@ -224,6 +228,7 @@ class RegularTable {
    * `entries_` の中から `GcSamplingEntries` 個のエントリの探索量を調べ、下位 `kGcRemovalRatio` のエントリを削除する。
    */
   void CollectGarbage(double gc_removal_ratio) {
+    g_gc_count_regular.fetch_add(1, std::memory_order_relaxed);  // TSUME fork: GC の回数
     // Amount を kGcSamplingEntries 個だけサンプリングする
     std::size_t counted_num = 0;
     std::size_t idx = 0;

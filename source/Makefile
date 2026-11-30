@@ -591,6 +591,10 @@ profgen:
 profuse:
 	$(MAKE) CPPFLAGS='$(CPPFLAGS) $(LTOFLAGS) -fprofile-use -lgcov' LDFLAGS='$(LDFLAGS) -fprofile-use -lgcov $(LTOFLAGS)'
 
+# TSUME fork: profuse without "all" (whose "clean" deletes the .gcda files that profgen's run wrote)
+profuse-keep:
+	$(MAKE) CPPFLAGS='$(CPPFLAGS) $(LTOFLAGS) -fprofile-use -lgcov' LDFLAGS='$(LDFLAGS) -fprofile-use -lgcov $(LTOFLAGS)' $(TARGET)
+
 pgo:
 	$(MAKE) profgen
 	@./$(TARGET) EvalDir ../build/eval , bench , quit

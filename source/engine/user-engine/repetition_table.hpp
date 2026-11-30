@@ -5,6 +5,8 @@
 #define KOMORI_REPETITION_TABLE_HPP_
 
 #include <optional>
+#include <atomic>
+#include <cstdint>
 #include <shared_mutex>
 #include <vector>
 
@@ -13,6 +15,8 @@
 #include "shared_exclusive_lock.hpp"
 
 namespace komori::tt {
+/// TSUME fork: CollectGarbage() を呼んだ回数（tsume-batch が問いごとに出す）
+inline std::atomic<std::uint64_t> g_gc_count_repetition{0};
 /**
  * @brief 千日手手順（経路ハッシュ値）を記録する置換表
  *
@@ -199,6 +203,7 @@ class RepetitionTable {
    * エントリをできるだけ手前に詰める。（コンパクション）
    */
   void CollectGarbage() {
+    g_gc_count_repetition.fetch_add(1, std::memory_order_relaxed);  // TSUME fork: GC の回数
     // [erased_generation, generation_] の範囲のエントリだけを残す。
     const auto erased_generation = generation_ - kGcKeepGeneration;
 
