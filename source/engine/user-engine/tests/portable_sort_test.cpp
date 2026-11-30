@@ -70,3 +70,26 @@ TEST(PortableSortTest, SameAsLibstdcxx) {
   }
 }
 #endif  // defined(__GLIBCXX__)
+
+TEST(PortableSortTest, ProxyReference) {
+  // std::vector<bool> の要素は代理参照なので、退避する値は値型で持たないと上書きされる
+  for (const std::size_t n : {2, 3, 17, 40, 100}) {
+    std::vector<bool> vec(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      vec[i] = (i * 7 + 3) % 5 < 2;
+    }
+    const auto num_true = std::count(vec.begin(), vec.end(), true);
+    komori::PortableSort(vec.begin(), vec.end(), [](bool lhs, bool rhs) { return lhs < rhs; });
+    EXPECT_EQ(std::count(vec.begin(), vec.end(), true), num_true) << n;
+    EXPECT_TRUE(std::is_sorted(vec.begin(), vec.end())) << n;
+  }
+}
+
+TEST(PortableSortTest, ProxyReferenceHeap) {
+  // 深さの上限で使うヒープソートの経路
+  std::vector<bool> vec{true, false, true, false, false, true, false};
+  auto comp = [](bool lhs, bool rhs) { return lhs < rhs; };
+  komori::detail::psort::HeapSelectAndSort(vec.begin(), vec.end(), vec.end(), comp);
+  EXPECT_EQ(std::count(vec.begin(), vec.end(), true), 3);
+  EXPECT_TRUE(std::is_sorted(vec.begin(), vec.end()));
+}
