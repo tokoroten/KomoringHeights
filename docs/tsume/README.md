@@ -146,3 +146,12 @@ TSUME's checker was run as a separate process: `tsume/reports/work/cert-emit/tar
   commit "perf: clear only the entries used since the last clear"). On the 3,575 questions at 256 MB / 20 M,
   verdicts, nodes, PVs and GC counts equal the full clear; process CPU 719 s -> 522 s, weighted CPU per 10,000
   catalog rows 5,920 s -> 2,473 s.
+
+## threads=N (2026-12-01)
+
+`tsume-batch threads=N` runs each question with N threads (shared table, KomoringHeights' own parallel search).
+With N > 1 the used-entry log is off (full clear per question), certificates are refused ("certificates need
+threads=1"), and results are not deterministic. The node limit is checked by thread 0 at every call; the other
+threads stop at their next check, so a stopped search overshoots by a few nodes (at most 26 seen at 4 threads).
+On the 40 heaviest bench200 questions at 20 M nodes, 4 threads gave no verdict that contradicts 1 thread; 4 of the
+40 that 1 thread resolved were unknown with 4 threads at the same total budget (wall time 507 s -> 118 s).
