@@ -1,6 +1,7 @@
 ﻿#include "komoring_heights.hpp"
 
 #include "../../usi.h"
+#include "futile_interposition.hpp"
 #include "mate_len.hpp"
 #include "search_result.hpp"
 #include "typedefs.hpp"
@@ -120,7 +121,13 @@ std::pair<Move, MateLen> LookUpMaxDisprovenAndNode(tt::TranspositionTable& tt, N
 
 void KomoringHeights::Init(const EngineOption& option, std::uint32_t num_threads) {
   option_ = option;
+  const bool exclude_futile_drops = option_.futile_interposition == FutileInterposition::kAllDrops;
+  const bool futile_changed = g_exclude_futile_drops.exchange(exclude_futile_drops) != exclude_futile_drops;
   tt_.Resize(option_.hash_mb);
+  if (futile_changed) {
+    // 無駄合の扱いが変わると以前の探索結果は使えない
+    tt_.Clear();
+  }
   expansion_list_.resize(num_threads);
   expansion_list_.shrink_to_fit();
 

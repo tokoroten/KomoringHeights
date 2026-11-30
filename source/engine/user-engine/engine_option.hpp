@@ -22,6 +22,14 @@ enum class ScoreCalculationMethod {
 };
 
 /**
+ * @brief 無駄合の判定方法。
+ */
+enum class FutileInterposition {
+  kNone,      ///< 無駄合を判定しない
+  kAllDrops,  ///< 応手がすべて王手の線上への合駒（打つ手）のとき、無駄合を応手から除く
+};
+
+/**
  * @brief 余詰探索の度合い。
  */
 enum class PostSearchLevel {
@@ -97,6 +105,16 @@ inline const DefaultOrderedMap<std::string, ScoreCalculationMethod> score_calucl
     },
 };
 
+/// 無駄合の判定方法 `FutileInterposition` 用の Combo 定義。
+inline const DefaultOrderedMap<std::string, FutileInterposition> futile_interposition_option{
+    "None",
+    FutileInterposition::kNone,
+    {
+        {"None", FutileInterposition::kNone},
+        {"AllDrops", FutileInterposition::kAllDrops},
+    },
+};
+
 /// 余詰探索方法 `PostSearchLevel` 用の Combo 定義。
 inline const DefaultOrderedMap<std::string, PostSearchLevel> post_search_level{
     "MinLength",
@@ -155,8 +173,9 @@ struct EngineOption {
   std::uint64_t pv_interval;         ///< 探索進捗を表示する間隔[ms]。0 ならば全く出力しない。
   bool root_is_and_node_if_checked;  ///< 開始局面が王手されているとき、玉方手番として扱うフラグ。
 
-  ScoreCalculationMethod score_method;  ///< スコアの計算法
-  PostSearchLevel post_search_level;    ///< 余詰探索の度合い
+  ScoreCalculationMethod score_method;       ///< スコアの計算法
+  PostSearchLevel post_search_level;         ///< 余詰探索の度合い
+  FutileInterposition futile_interposition;  ///< 無駄合の判定方法
 
   std::string tt_read_path;   ///< TTを読み込むファイル名
   std::string tt_write_path;  ///< TTを書き込むファイル名
@@ -188,6 +207,8 @@ struct EngineOption {
     o["ScoreCalculation"] << USI::Option(detail::score_caluclation_option.Keys(),
                                          detail::score_caluclation_option.DefaultKey());
     o["PostSearchLevel"] << USI::Option(detail::post_search_level.Keys(), detail::post_search_level.DefaultKey());
+    o["FutileInterposition"] << USI::Option(detail::futile_interposition_option.Keys(),
+                                            detail::futile_interposition_option.DefaultKey());
 
 #if defined(USE_TT_SAVE_AND_LOAD)
     o["TTReadPath"] << USI::Option("");
@@ -221,6 +242,8 @@ struct EngineOption {
 
     score_method = detail::score_caluclation_option.Get(detail::ReadOption<std::string>(o, "ScoreCalculation"));
     post_search_level = detail::post_search_level.Get(detail::ReadOption<std::string>(o, "PostSearchLevel"));
+    futile_interposition =
+        detail::futile_interposition_option.Get(detail::ReadOption<std::string>(o, "FutileInterposition"));
 
 #if defined(USE_TT_SAVE_AND_LOAD)
     tt_read_path = detail::ReadOption<std::string>(o, "TTReadPath");

@@ -3,6 +3,7 @@
 #include "../engine_option.hpp"
 
 using komori::EngineOption;
+using komori::FutileInterposition;
 using komori::PostSearchLevel;
 using komori::ScoreCalculationMethod;
 
@@ -14,6 +15,7 @@ TEST(EngineOptionTest, Init) {
   EXPECT_NE(o.find("PvInterval"), o.end());
   EXPECT_NE(o.find("RootIsAndNodeIfChecked"), o.end());
   EXPECT_NE(o.find("ScoreCalculation"), o.end());
+  EXPECT_NE(o.find("FutileInterposition"), o.end());
 }
 
 TEST(EngineOptionTest, Default) {
@@ -32,6 +34,7 @@ TEST(EngineOptionTest, Default) {
   EXPECT_EQ(op.root_is_and_node_if_checked, true);
   EXPECT_EQ(op.score_method, ScoreCalculationMethod::kPonanza);
   EXPECT_EQ(op.post_search_level, PostSearchLevel::kMinLength);
+  EXPECT_EQ(op.futile_interposition, FutileInterposition::kNone);
   EXPECT_EQ(op.tt_read_path, std::string{});
   EXPECT_EQ(op.tt_write_path, std::string{});
 }
@@ -49,4 +52,5 @@ TEST(EngineOptionTest, NoInitialization) {
   EXPECT_EQ(op.root_is_and_node_if_checked, false);
   EXPECT_EQ(op.score_method, ScoreCalculationMethod::kPonanza);
   EXPECT_EQ(op.post_search_level, PostSearchLevel::kNone);
+  EXPECT_EQ(op.futile_interposition, FutileInterposition::kNone);
 }
