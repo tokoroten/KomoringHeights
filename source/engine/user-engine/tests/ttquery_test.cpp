@@ -369,3 +369,24 @@ TEST_F(QueryTest, SetResult_RepetitionUpdate) {
   EXPECT_EQ(entries_[2].Amount(), 1);
   EXPECT_TRUE(rep_table_.Contains(path_key_, MateLen{334}));
 }
+
+TEST_F(QueryTest, FullTable) {
+  // TSUME fork: 空きのない表でも、引くと書くが終わる（以前は空のエントリを探して無限ループになった）
+  for (std::size_t i = 0; i < entries_.size(); ++i) {
+    entries_[i].Init(board_key_ + 1 + i, hand_);
+  }
+  const auto before = komori::tt::g_tt_full_evictions.load();
+
+  bool does_have_old_child{false};
+  const auto result = query_.LookUp(does_have_old_child, MateLen{334}, kDefaultInitialEvalFunc);
+  EXPECT_EQ(result.Pn(), kPnDnUnit);
+  EXPECT_EQ(result.Dn(), kPnDnUnit);
+  EXPECT_EQ(query_.FinalRange().second, komori::kDepthMaxPlus1MateLen);
+
+  const auto disproven = SearchResult::MakeFinal<false>(hand_, MateLen{33}, 1);
+  query_.SetResult(disproven);
+  EXPECT_EQ(komori::tt::g_tt_full_evictions.load(), before + 1);
+  // 書いた結果は引ける
+  const auto result2 = query_.LookUp(does_have_old_child, MateLen{33}, kDefaultInitialEvalFunc);
+  EXPECT_EQ(result2.Dn(), 0);
+}

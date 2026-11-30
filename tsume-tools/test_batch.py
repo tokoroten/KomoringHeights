@@ -22,6 +22,7 @@ Checks
   9. Bad arguments stop the batch with a message; bad lines (escape, board, number overflow, rulef) answer "error".
  9b. Escaped keys are decoded ("mo\\u0076es" is "moves"); duplicate keys, bare ids other than numbers / true /
      false / null, 10-rank boards and 2^64 nodes are errors.
+ 11. A 1 MB table (it fills up between GC checks) with node limits up to 1,000,000 finishes and reports "ttFull".
  10. Small budgets (1..200 nodes) never answer against the full search, and every mate PV is complete (replayed
      from the root to a mate). post=Full is accepted as MinLength; mateLenMinimal is reported with MinLength.
 Runs the engine at BELOW_NORMAL priority without a console window.
@@ -35,7 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = 0x08000000 | 0x00004000 if os.name == 'nt' else 0
 
 
-def run_batch(binary, lines, hash_mb, extra='', expect=None):
+def run_batch(binary, lines, hash_mb, extra='', expect=None, timeout=None):
     command = f'tsume-batch hash={hash_mb} {extra}'.strip()
     if binary.startswith('docker:'):
         cmd = ['docker', 'run', '--rm', '-i', '--cpus', '2', '-v', 'E:/GitHub/KomoringHeights:/src', 'kh-build:jammy',
@@ -43,7 +44,7 @@ def run_batch(binary, lines, hash_mb, extra='', expect=None):
     else:
         cmd = [binary, command, ',', 'quit']
     p = subprocess.run(cmd, input=''.join(x + '\n' for x in lines) + 'end\n', capture_output=True,
-                       text=True, creationflags=FLAGS, env={**os.environ, 'MSYS_NO_PATHCONV': '1'})
+                       text=True, creationflags=FLAGS, env={**os.environ, 'MSYS_NO_PATHCONV': '1'}, timeout=timeout)
     out = []
     for line in p.stdout.splitlines():
         if line.startswith('{'):
@@ -237,6 +238,23 @@ def main():
     bad_pv = [r['id'] for r in out1 if r['verdict'] == 'mate' and not (r.get('pvComplete') and 'mateLen' in r)]
     print(f'1b. complete PVs in check 1: missing {bad_pv}', 'ok' if not bad_pv else 'FAIL')
     fails += bool(bad_pv)
+    # 11. a 1 MB table fills up between GC checks: probing a full table used to loop for ever (no node counted, so
+    #     the node limit never stopped it). Every question must finish within the time limit, and the full table is
+    #     reported as ttFull.
+    tiny = [{'id': f'tiny-{b}', 'position': heavy['position'], 'nodes': b} for b in (150000, 200000, 1000000)]
+    tiny += [{**q, 'id': q['id'] + '-tiny', 'nodes': 300000} for q in qs[:10]]
+    try:
+        rt = run_batch(binary, [json.dumps(q) for q in tiny], 1, timeout=600)
+        stopped = all(r['verdict'] != 'unknown' or r['nodes'] >= next(q['nodes'] for q in tiny if q['id'] == r['id'])
+                      for r in rt)
+        full = sum(r.get('ttFull', 0) for r in rt)
+        ok = stopped and full > 0
+        print(f'11. 1 MB table: {len(rt)} answers within 600 s, all stopped at the limit or solved {stopped}, '
+              f'evictions (ttFull) {full}', 'ok' if ok else 'FAIL')
+    except subprocess.TimeoutExpired:
+        ok = False
+        print('11. 1 MB table: did not finish in 600 s FAIL')
+    fails += not ok
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)
 

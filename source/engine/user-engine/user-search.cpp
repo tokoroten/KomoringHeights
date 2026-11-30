@@ -189,10 +189,11 @@ void Thread::search() {
 //                PV only), "mateLenMinimal" (post=MinLength only: true when the shortening finished, i.e. no budget
 //                stop and no depth cutoff), "depthCutoff" (true when the search reached the depth limit 4000; that
 //                cutoff counts as a repetition, so a nomate answer becomes "unknown"), "gc"/"gcRep" (GC calls of the
-//                regular / repetition table), "clearMs" (TT clear before the question), "ms" (wall time, not
-//                deterministic), "error". With cert=1 (or "cert": true in the question): "cert" = {"kind", "built",
-//                "certificate", "positions", "choices", "bytes", "steps", "searchNodes", "maxDepth", "reason", "ms"}
-//                for mate / nomate answers.
+//                regular / repetition table), "ttFull" (only when > 0: entries evicted because the regular table had
+//                no free slot, a sign that the hash is too small), "clearMs" (TT clear before the question), "ms" (wall
+//                time, not deterministic), "error". With cert=1 (or "cert": true in the question): "cert" = {"kind",
+//                "built", "certificate", "positions", "choices", "bytes", "steps", "searchNodes", "maxDepth", "reason",
+//                "ms"} for mate / nomate answers.
 // ---------------------------------------------------------------------------
 namespace {
 /// 根 `root` から `pv` を並べて、どの手も合法で、詰み（rule_f2 なら無駄合だけの局面も詰み）で終わるか
@@ -596,6 +597,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     g_searcher.Clear();
     const auto clear_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tc0);
     komori::tt::g_gc_count_regular.store(0);
+    komori::tt::g_tt_full_evictions.store(0);
     komori::tt::g_gc_count_repetition.store(0);
     g_search_result = komori::NodeState::kUnknown;
     // 証明書は TSUME の検査器の規約（無駄合も応手）で作るので、無駄合を除いた探索からは作れない
@@ -682,6 +684,10 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     }
     os << ",\"gc\":" << komori::tt::g_gc_count_regular.load()
        << ",\"gcRep\":" << komori::tt::g_gc_count_repetition.load() << ",\"clearMs\":" << clear_ms.count();
+    if (const auto evictions = komori::tt::g_tt_full_evictions.load(); evictions > 0) {
+      // 通常表が空きなく埋まり、エントリを捨てて作った回数（表が小さすぎる印）
+      os << ",\"ttFull\":" << evictions;
+    }
     os << ",\"ms\":" << std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count() << "}";
     *out << os.str() << std::endl;
   }

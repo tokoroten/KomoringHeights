@@ -17,6 +17,8 @@
 namespace komori::tt {
 /// TSUME fork: CollectGarbage() を呼んだ回数（tsume-batch が問いごとに出す）
 inline std::atomic<std::uint64_t> g_gc_count_regular{0};
+/// TSUME fork: 表が空きなく埋まっていて、エントリを捨てて作った回数（tsume-batch が問いごとに出す）
+inline std::atomic<std::uint64_t> g_tt_full_evictions{0};
 /**
  * @brief `[begin_ptr, end_ptr)` の循環配列を指すポインタを管理するクラス。
  *
@@ -93,6 +95,9 @@ class CircularEntryPointer {
       used_log_->Add(static_cast<std::size_t>(curr_ptr_ - begin_ptr_));
     }
   }
+
+  /// TSUME fork: 循環領域の要素数（探索を 1 周で打ち切るのに使う）
+  constexpr std::size_t Size() const noexcept { return static_cast<std::size_t>(end_ptr_ - begin_ptr_); }
 
   /// 生ポインタを取得する（テスト用）
   constexpr Entry* data() const noexcept { return curr_ptr_; }
