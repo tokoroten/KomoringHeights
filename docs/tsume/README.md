@@ -42,7 +42,7 @@ The docker image was made with `docker run` + `apt-get install -y --no-install-r
 ## Batch mode (`tsume-batch`)
 
 ```
-kh-tsume "tsume-batch hash=256 nodes=20000000 post=MinLength rulef=1 pv=canonical in=questions.jsonl out=answers.jsonl" , quit
+kh-tsume "tsume-batch hash=256 nodes=20000000 rulef=1 pv=canonical in=questions.jsonl out=answers.jsonl" , quit
 ```
 
 Arguments (2026-12-02; an unknown argument stops the batch with "bad tsume-batch argument"):
@@ -51,7 +51,6 @@ Arguments (2026-12-02; an unknown argument stops the batch with "bad tsume-batch
 | --- | --- | --- |
 | `hash` | MB of the table | TSUME driver, Rust oracle |
 | `nodes` | default budget of a question (0 = unlimited); the search, its shortening and the rule-F / canonical reconstruction each get it | TSUME driver, Rust oracle |
-| `post` | PostSearchLevel (`None` default, `UpperBound`, `MinLength`; `Full` = MinLength) | TSUME driver |
 | `rulef` | 0 (default), 2 (rule F2), 1 (rule F classical, F1 + F2) | Rust oracle (the driver per question) |
 | `threads` | search threads of a question (default 1; rulef=1 needs 1) | Rust oracle (`--rule-b-oracle-threads`) |
 | `ufz`, `multipv`, `maxlen`, `pv` | defaults of the question fields of the same name | (per question) |
@@ -65,7 +64,8 @@ depend on the questions before it (checked: the same batch reversed gives the sa
 the last one without it.
 
 Question (one JSON object per line): `id` (any JSON value, echoed), `sfen` plus optional `moves` (array of USI moves);
-optional `nodes`, `rulef`, `ufz`, `multipv`, `maxlen`, `pv`, `listMoves`, `keepTable`.
+optional `nodes`, `rulef`, `ufz`, `multipv`, `maxlen`, `pv`, `listMoves`, `keepTable`, `post` (PostSearchLevel:
+`None` default, `UpperBound`, `MinLength`; a question field only since 2026-12-02, see "One process per worker").
 
 Answer: `id`, `verdict` (`mate` / `nomate` / `notWithin` / `unknown` / `error`), `state` (root `proven` / `disproven` /
 `repetition` / `unknown`), `nodes` (search nodes), `rootOr`, `rootSfen` (the position after `moves`), `mateLen` and
@@ -160,7 +160,7 @@ afresh (review item 2). The review's fixtures are unit tests: `RuleFTest.NoPromo
 node. The root's checks are KomoringHeights' own OR-node `MovePicker` (CHECKS_ALL then legality, so a board move and
 its promotion are two checks; pawn, bishop and rook non-promotions are generated), sorted by USI byte order, and
 searched in that order, each as a question of its own on the position after the check (an AND root, a cleared table,
-the question's `nodes` as its budget; the batch's `post`, `rulef`, `ufz`). Each entry is
+the question's `nodes` as its budget, `post`, `rulef`, `ufz`). Each entry is
 therefore equal to a plain question on that child (verdict, nodes, PV, length), which test_batch check 13 verifies on
 every entry. The listing stops after N mates (`"stop":"multipv"`) or after the last check
 (`"stop":"all"`). (`multipvnodes` / `"multipvNodes"`, a total budget of the listing, was removed 2026-12-02.)
@@ -469,7 +469,7 @@ deleted (its record stays in TSUME's `reports/work`); experiments use a branch o
 | Kind | Before | After |
 | --- | --- | --- |
 | tsume-batch arguments | hash, nodes, post, in, out, cert, certnodes, certsteps, certoracle, rulef, threads, clearlog, ufz, multipv, maxlen, multipvnodes, pv, pvnodes | hash, nodes, post, in, out, rulef, threads, ufz, multipv, maxlen, pv |
-| question fields | id, qid, sfen, moves, position, nodes, rulef, cert, certNodes, certSteps, certOracle, listMoves, pv, ufz, multipv, multipvNodes, targetLen, targetSearch, maxlen | id, sfen, moves, nodes, rulef, listMoves, pv, ufz, multipv, maxlen (and `keepTable`, added afterwards) |
+| question fields | id, qid, sfen, moves, position, nodes, rulef, cert, certNodes, certSteps, certOracle, listMoves, pv, ufz, multipv, multipvNodes, targetLen, targetSearch, maxlen | id, sfen, moves, nodes, rulef, listMoves, pv, ufz, multipv, maxlen (afterwards `keepTable` was added and `post` moved here from the arguments) |
 | answer fields removed | `cert`, `targetLen` / `withinTarget` / `belowTarget`, `pvOracle`, `"stop":"budget"` | |
 | USI options (fork) | ExactNodesLimit, RuleF2, PawnDropMateLegal | ExactNodesLimit (upstream PR branch) |
 | commands | tsume-batch, tsume-describe | tsume-batch |
@@ -497,3 +497,20 @@ equal apart from the build stamp; nodes (search + pvNodes) 1,338.3 M -> 1,231.6 
 regionF1 0.45 M -> 0.28 M, mainLine unchanged. Two failing rows stay failing but cheaper (one no longer reaches the
 row cost cap). test_batch check 27 compares kept and cleared answers on 13 positions x 4 rules and runs the kept batch
 twice (same answers and nodes).
+
+## One process per worker: `post` is a question field (2026-12-02)
+
+TSUME's driver ran two processes per worker: `post=None` for verdict questions and `post=MinLength` for length
+questions, so a row's main line (length) and its region listings (verdict) never shared a table. `post` is now a
+question field only (the batch argument is gone, an old `post=` argument stops the batch; `Full` is no longer
+accepted), so one process serves both, and with `keepTable` questions of the same rule tag share the table across
+purposes. The pair the driver measured as largest (mainLine, F2 + forbid -> ruleB, rulef 0 + allow) changes rule tag,
+so it is still cleared; what is shared is mainLine / regionF1Len (length, F2) -> regionCorrect / regionLongest /
+regionF1 (verdict, F2) and the like.
+
+Cycle set against keep-row (same build, both with keepTable; TSUME `reports/work/kh-fork-1130/one-process/`):
+PASS 128 -> 128, nothing newly failing, no failure changed, every record equal apart from node counts; nodes (search +
+pvNodes) 1,231.6 M -> 1,189.3 M (-3.4 %), search nodes 1,035.8 M -> 1,009.5 M (-2.5 %); per row regionCorrect
+0.73 M -> 0.45 M, regionLongest 49 k -> 43 k, regionF1 280 k -> 274 k, ruleB and mainLine unchanged. Against the
+cleared baseline (ecf-base) -11.1 %. A worker needs one process (one table) instead of two. test_batch check 27 now
+asks its four questions with different post levels in one process.

@@ -248,7 +248,7 @@ void Thread::search() {
 // ---------------------------------------------------------------------------
 // TSUME fork: batch mode
 //
-//   tsume-batch [hash=<MB>] [nodes=<default budget>] [post=None|UpperBound|MinLength] [in=<path>] [out=<path>]
+//   tsume-batch [hash=<MB>] [nodes=<default budget>] [in=<path>] [out=<path>]
 //               [rulef=0|1|2] [threads=<N>] [ufz=forbid|allow] [multipv=<N>|all] [maxlen=<plies>] [pv=kh|canonical]
 //
 // Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
@@ -265,11 +265,13 @@ void Thread::search() {
 //                "rulef" (0; 2: rule F2, futile interpositions are no replies; 1: rule F classical = F1 + F2, lengths and
 //                main line from rule_f1.hpp after the F2 search, threads=1), "ufz", "multipv", "maxlen", "pv",
 //                "listMoves" (override the batch arguments; listMoves: "rootMoves", the root's moves in USI order),
-//                "keepTable" (true: do not clear the table before this question; MultiPV children share it too).
+//                "keepTable" (true: do not clear the table before this question; MultiPV children share it too),
+//                "post" ("None" (default) | "UpperBound" | "MinLength": the shortening after the search; a question
+//                field only, so one process serves TSUME's verdict and length questions and they share the table).
 // Output fields: "id", "verdict" ("mate" | "nomate" | "notWithin" (maxlen) | "unknown" | "error"), "state" (root
 //                NodeState), "nodes", "rootOr", "pv" and "pvComplete" (mate only; the PV is replayed from the root and is
 //                complete when every move is legal and it ends in mate, under rule F2 when rulef != 0), "mateLen" (mate
-//                with a complete PV only), "mateLenMinimal" (post=MinLength only: true when the shortening finished, i.e.
+//                with a complete PV only), "mateLenMinimal" ("post": "MinLength" only: true when the shortening finished, i.e.
 //                no budget stop and no depth cutoff), "depthCutoff" (true when the search reached the depth limit 4000;
 //                that cutoff counts as a repetition, so a nomate answer becomes "unknown"), "gc"/"gcRep" (GC calls of the
 //                regular / repetition table), "ttFull" (only when > 0: entries evicted because the regular table had no
@@ -285,12 +287,12 @@ void Thread::search() {
 // attack node (attacker to move). Every legal check of the root is listed (KomoringHeights' own move generation:
 // CHECKS_ALL, so a board move and its promotion are two checks; pawn, bishop and rook non-promotions included), in USI
 // byte order, and searched in that order one by one as a question of its own: the position after the check, an AND
-// root, a cleared table, the question's "nodes" as its budget, the batch's post level and rulef / ufz. The listing stops
+// root, a cleared table, the question's "nodes" as its budget, the question's post level and rulef / ufz. The listing stops
 // after N mates ("stop":"multipv") or after the last check ("stop":"all"). Answer: "id", "verdict" ("mate" when a mate
 // is listed, "nomate" / "notWithin" when every check was searched and refuted, else "unknown"), "multipv", "rootOr",
 // "rootSfen", "checks" (the number of legal checks), "stop", "nodes" (the sum), "mates": [{"move", "mateLen" (plies
 // from the root, the check included; only with a complete PV), "lenMinimal" (true when that length is proven minimal:
-// post=MinLength finished the shortening, or the check mates at once), "pvComplete", "pv" (from the root, the check
+// "post": "MinLength" finished the shortening, or the check mates at once), "pvComplete", "pv" (from the root, the check
 // first), "hand" (the attacker's hand where the PV ends, SFEN hand notation, "-" when empty; under rulef=2 the futile
 // drops are not played), "komaAmari" (that hand is not empty), "endsPawnDrop" (the PV's last move is a pawn drop;
 // under ufz=allow that last move is a pawn-drop mate, 打ち歩詰め under the real rule), "twin" (the promotion twin of the
@@ -502,6 +504,8 @@ struct BatchExtra {
   bool keep_table{false};
   bool canonical{false};
   bool ufz_allow{false};
+  /// 余詰探索の度合い（"post": "None"（既定） | "UpperBound" | "MinLength"。問いの欄だけ。まとめ流しの引数は無い）
+  std::string post{"None"};
   std::uint64_t multipv{0};
 };
 
@@ -545,6 +549,13 @@ std::optional<std::string> BatchParse(const std::string& line,
   }
   if (obj.count("listMoves")) {
     extra.list_moves = (obj["listMoves"] == "true" || obj["listMoves"] == "1");
+  }
+  if (obj.count("post")) {
+    const auto v = komori::tjson::DecodeString(obj["post"]);
+    if (!v || (*v != "None" && *v != "UpperBound" && *v != "MinLength")) {
+      return std::string{"bad post (\"None\", \"UpperBound\" or \"MinLength\")"};
+    }
+    extra.post = *v;
   }
   if (obj.count("keepTable")) {
     extra.keep_table = (obj["keepTable"] == "true" || obj["keepTable"] == "1");
@@ -928,7 +939,6 @@ std::string RunMultiPv(Position& pos,
 void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states) {
   std::uint64_t hash_mb = 1024;
   std::uint64_t default_nodes = 0;
-  std::string post = "None";
   std::string in_path;
   std::string out_path;
   int rulef_default = 0;
@@ -959,12 +969,6 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       read_uint(val, hash_mb);
     } else if (key == "nodes") {
       read_uint(val, default_nodes);
-    } else if (key == "post") {
-      // Full は MinLength の別名（以前の説明の名前）。ほかの名前は誤り（エンジンは知らない名前を None にしてしまう）
-      post = val == "Full" ? std::string("MinLength") : val;
-      if (post != "None" && post != "UpperBound" && post != "MinLength") {
-        bad_arg = true;
-      }
     } else if (key == "in") {
       in_path = val;
     } else if (key == "out") {
@@ -1023,13 +1027,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   // まとめ流しが書き換える USI のオプション（抜けるときに戻す。Threads と USI_Hash は isready で効くので、
   // まとめ流しの値のまま）
   std::vector<std::pair<std::string, std::string>> saved_options;
-  for (const char* name : {"PvInterval", "PostSearchLevel", "NodesLimit", "ExactNodesLimit"}) {
+  for (const char* name : {"PvInterval", "NodesLimit", "ExactNodesLimit"}) {
     saved_options.emplace_back(name, static_cast<std::string>(Options[name]));
   }
   Options["Threads"] = std::to_string(threads);
   Options["USI_Hash"] = std::to_string(hash_mb);
   Options["PvInterval"] = std::string("0");
-  Options["PostSearchLevel"] = post;
   Options["NodesLimit"] = std::string("0");
   Options["ExactNodesLimit"] = std::string("true");
   is_ready();
@@ -1135,6 +1138,9 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       continue;
     }
     komori::g_rule_f2.store(rulef != 0);
+    g_option.post_search_level = extra.post == "MinLength"    ? komori::PostSearchLevel::kMinLength
+                                 : extra.post == "UpperBound" ? komori::PostSearchLevel::kUpperBound
+                                                              : komori::PostSearchLevel::kNone;
     g_canon_mode = extra.canonical && threads == 1;
     // 手順の組み立て（F1、pv=canonical）の予算は問いの nodes（探索と同じ。0 = 上限なし）
     g_canon_budget = nodes;
@@ -1145,7 +1151,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     komori::g_rule_f_memo_cap.store(std::max<std::size_t>(
         static_cast<std::size_t>((std::max<std::uint64_t>(hash_mb, 16) << 20) / 16 / 48), std::size_t{1} << 20));
     if (extra.multipv > 0) {
-      *out << RunMultiPv(pos, states, id, sfen, moves, nodes, extra.multipv, rulef, extra.ufz_allow, post, extra.maxlen,
+      *out << RunMultiPv(pos, states, id, sfen, moves, nodes, extra.multipv, rulef, extra.ufz_allow, extra.post, extra.maxlen,
                          extra.keep_table)
            << std::endl;
       g_option.root_max_len = -1;
@@ -1264,7 +1270,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
         os << ",\"mateLenMinimal\":" << (f1_mate && g_f1_result.minimal ? "true" : "false")
            << ",\"pvCanonical\":" << (complete && f1_line && g_f1_result.canonical ? "true" : "false")
            << ",\"pvNodes\":" << g_f1_nodes;
-      } else if (post == "MinLength") {
+      } else if (extra.post == "MinLength") {
         os << ",\"mateLenMinimal\":"
            << (complete && g_searcher.MinLengthCertified() && !depth_cutoff ? "true" : "false");
       }

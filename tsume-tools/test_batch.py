@@ -15,13 +15,13 @@ Checks
   7. rulef=2: verdicts equal rulef=0 and mate lengths are never longer (MinLength); the review's counterexample
      (a promoting capture outside the promotion zone) keeps its 2-ply mate.
   8. threads=2: no verdict contradicts 1 thread.
-  9. Bad arguments (and removed ones, e.g. pvnodes) stop the batch with a message; bad lines (escape, board, number
-     overflow, rulef) answer "error".
+  9. Bad arguments (and removed ones, e.g. pvnodes, post) stop the batch with a message; bad lines (escape, board,
+     number overflow, rulef, post other than None / UpperBound / MinLength) answer "error".
  9b. Escaped keys are decoded ("mo\\u0076es" is "moves"); duplicate keys, bare ids other than numbers / true /
      false / null, 10-rank boards and 2^64 nodes are errors.
  11. A 1 MB table (it fills up between GC checks) with node limits up to 1,000,000 finishes and reports "ttFull".
  10. Small budgets (1..200 nodes) never answer against the full search, and every mate PV is complete (replayed
-     from the root to a mate). post=Full is accepted as MinLength; mateLenMinimal is reported with MinLength.
+     from the root to a mate); mateLenMinimal is reported with MinLength.
  12. ufz=allow (pawn-drop mate legal): a pawn-drop mate in 1 is found (the 1-ply mate routine has no pawn drops);
      the question's "ufz" overrides the batch argument; on the questions of check 1 without an attacker king, a mate
      under the real rule stays a mate and a no-mate under the relaxed rule stays a no-mate under the real rule
@@ -70,7 +70,8 @@ only them.
  26. A bounded rulef=1 question (maxlen, a MultiPV listing) on a position with no mate at all is refuted
      at once (F2's unbounded no-mate settles it before F1 reads the bounded tree).
  27. "keepTable": true keeps the table of the previous question: on the 13 positions of check 25, each asked four
-     times in a row with other rules (rulef=1, rulef=0 + ufz=allow, rulef=2 + multipv all, rulef=1 again), the kept
+     times in a row with other rules and post levels (rulef=1 MinLength, rulef=0 + ufz=allow, rulef=2 + multipv all,
+     rulef=1 post None; one process, as TSUME's driver uses it), the kept
      table gives the verdicts, lengths, PVs and MultiPV lists of the cleared table, and the same batch run twice gives
      the same answers (nodes included); the kept table saves nodes.
 Runs the engine at BELOW_NORMAL priority without a console window.
@@ -84,7 +85,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = 0x08000000 | 0x00004000 if os.name == 'nt' else 0
 
 
-def run_batch(binary, lines, hash_mb, extra='', expect=None, timeout=None):
+def run_batch(binary, lines, hash_mb, extra='', expect=None, timeout=None, raw=False):
+    """Answers of one tsume-batch process. "post=X" in extra is not a batch argument (it was removed 2026-12-02):
+    it is put into every JSON question that has no "post" of its own (raw=True sends extra as it is)."""
+    if not raw:
+        words = extra.split()
+        posts = [w[5:] for w in words if w.startswith('post=')]
+        extra = ' '.join(w for w in words if not w.startswith('post='))
+        if posts:
+            lines = [with_post(x, posts[-1]) for x in lines]
     command = f'tsume-batch hash={hash_mb} {extra}'.strip()
     if binary.startswith('docker:'):
         cmd = ['docker', 'run', '--rm', '-i', '--cpus', '2', '-v', 'E:/GitHub/KomoringHeights:/src', 'kh-build:jammy',
@@ -103,6 +112,16 @@ def run_batch(binary, lines, hash_mb, extra='', expect=None, timeout=None):
         print(p.stdout[-2000:], p.stderr[-2000:])
         raise SystemExit(f'expected {len(lines)} answers, got {len(out)}')
     return out
+
+
+def with_post(line, post):
+    try:
+        q = json.loads(line)
+    except ValueError:
+        return line
+    if not isinstance(q, dict) or 'post' in q:
+        return line
+    return json.dumps(dict(q, post=post))
 
 
 def run_lines(binary, command, text):
@@ -188,7 +207,8 @@ def keep_table_check(binary, hash_mb):
     """Check 27: "keepTable" keeps the previous question's table; answers equal the cleared table's, deterministic."""
     rows = [l.rstrip('\n').split('\t') for l in open(os.path.join(HERE, 'tests', 'issue15.tsv'), encoding='utf-8')
             if l.strip() and not l.startswith('#')]
-    seq =[{'rulef': 1}, {'rulef': 0, 'ufz': 'allow'}, {'rulef': 2, 'multipv': 'all'}, {'rulef': 1}]
+    seq = [{'rulef': 1, 'post': 'MinLength'}, {'rulef': 0, 'ufz': 'allow', 'post': 'None'},
+           {'rulef': 2, 'multipv': 'all', 'post': 'None'}, {'rulef': 1, 'post': 'None'}]
 
     def lines(keep):
         return [json.dumps({'id': f'{r[0]}/{k}', 'sfen': r[1], **q, **({'keepTable': True} if keep and k else {})})
@@ -200,7 +220,7 @@ def keep_table_check(binary, hash_mb):
 
     def nodes(a):
         return a.get('nodes', 0) + a.get('pvNodes', 0)
-    args = 'post=MinLength pv=canonical nodes=20000000'
+    args = 'pv=canonical nodes=20000000'
     cleared = run_batch(binary, lines(False), hash_mb, args)
     kept = run_batch(binary, lines(True), hash_mb, args)
     again = run_batch(binary, lines(True), hash_mb, args)
@@ -421,8 +441,7 @@ def main():
     f2qs = [{'id': 'review-promote', 'sfen': '9/9/5B1G1/8p/6R1k/9/6G2/9/9 w g 1', 'nodes': 1000000},
             {'id': 'gold-knight', 'sfen': '9/9/9/9/9/8R/9/9/6G1k w gn 1', 'nodes': 1000000}]
     f2qs += [q for q in qs if q['id'] != 'kh2-7g7i']
-    # post=Full is the old name of MinLength
-    r0 = run_batch(binary, [json.dumps(q) for q in f2qs], hash_mb, 'post=Full rulef=0')
+    r0 = run_batch(binary, [json.dumps(q) for q in f2qs], hash_mb, 'post=MinLength rulef=0')
     r2 = run_batch(binary, [json.dumps(q) for q in f2qs], hash_mb, 'post=MinLength rulef=2')
     # lengths are compared only when both shortenings finished (mateLenMinimal); a budget stop leaves an upper bound
     both = lambda a, b: a.get('mateLenMinimal') and b.get('mateLenMinimal')
@@ -450,8 +469,9 @@ def main():
     arg_ok = 'rulef must be 0, 1 or 2' in text
     _, text2 = run_batch(binary, ['{"id": 1, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}'], hash_mb, 'nodes=abc', expect=0)
     arg_ok = arg_ok and 'bad tsume-batch argument' in text2
-    for removed in ('pvnodes=1000', 'clearlog=0', 'cert=1', 'multipvnodes=10'):
-        _, text3 = run_batch(binary, ['{"id": 1, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}'], hash_mb, removed, expect=0)
+    for removed in ('pvnodes=1000', 'clearlog=0', 'cert=1', 'multipvnodes=10', 'post=MinLength'):
+        _, text3 = run_batch(binary, ['{"id": 1, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}'], hash_mb, removed, expect=0,
+                             raw=True)
         arg_ok = arg_ok and 'bad tsume-batch argument' in text3
     lines = [r'{"id": "u", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1\uZZZZ"}',
              '{"id": "board", "sfen": "8k/9/9/9/9/9/9/9 b G 1"}',
@@ -462,12 +482,13 @@ def main():
              '{"id": oops, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}',
              '{"id": [1], "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}',
              '{"id": "dup", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}',
+             '{"id": "post", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "post": "Full"}',
              '{"id": "ok", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}',
              # an escaped key is the same key: "mo\\u0076es" is "moves", so the root is after G*1b (mate in 0)
              r'{"id": "esc\u0041", "sfen": "8k/9/9/7N1/9/9/9/9/9 b G 1", "mo\u0076es": ["G*1b"]}']
     re_ = run_batch(binary, lines, hash_mb)
     esc = re_[-1]
-    line_ok = [r['verdict'] for r in re_[:-1]] == ['error'] * 9 + ['nomate'] and esc['id'] == 'escA' and \
+    line_ok = [r['verdict'] for r in re_[:-1]] == ['error'] * 10 + ['nomate'] and esc['id'] == 'escA' and \
         esc['verdict'] == 'mate' and esc['mateLen'] == 0 and not esc['rootOr']
     ok = arg_ok and line_ok
     print(f'9. input errors: arguments {arg_ok}, lines {[(r["id"], r.get("error", r["verdict"])) for r in re_]}',
