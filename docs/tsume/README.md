@@ -564,11 +564,14 @@ tagged `kh-build:jammy` here):
 
 ```
 cd source
-make -j4 normal COMPILER=g++ TARGET_CPU=SSE42 YANEURAOU_EDITION=USER_ENGINE      OBJDIR=../build/linux-sse42/obj TARGET=../build/linux-sse42/kh-tsume
+make -j4 normal COMPILER=g++ TARGET_CPU=SSE42 YANEURAOU_EDITION=USER_ENGINE EXTRA_LDFLAGS=-static      OBJDIR=../build/linux-sse42/obj TARGET=../build/linux-sse42/kh-tsume
 ```
 
-(`tsume-tools/build.sh linux <name>` with `EXTRA="TARGET_CPU=SSE42"` runs the same command in that container.) The binary
-links libstdc++, libm, libc and libgcc_s dynamically, so run it on Ubuntu 22.04 or newer, or build on the box.
+(`tsume-tools/build.sh linux <name>` with `EXTRA="TARGET_CPU=SSE42 EXTRA_LDFLAGS=-static"` runs the same command in that
+container; `EXTRA_LDFLAGS` is upstream's hook, no Makefile change.) The binary is fully static (`ldd`: not a dynamic
+executable; the link gives no warning, the engine uses no NSS / dlopen functions), so it runs on any x86-64 Linux with
+SSE4.2: checked on Ubuntu 20.04 (`ubuntu:20.04`, a rulef=1 question answered). Without `-static` it links libstdc++,
+libm, libc and libgcc_s dynamically and needs Ubuntu 22.04 or newer.
 
 Parity, checked at 159a7338 (TSUME `reports/work/kh-fork-1130/linux-parity`): the 6,519 KH questions of one cycle-set
 run (148 rows, one-process driver with keepTable), replayed process by process in their original order, give
@@ -579,6 +582,7 @@ byte-identical answers (apart from `ms` / `clearMs`: verdicts, PVs, lengths, `no
 | Windows, llvm-mingw clang++ (`win`, the reference) | AVX2 + BMI2 (`-march=corei7-avx -mavx2`) | - | 990,713,939 | 135,074,318 |
 | Linux, g++ 11.4, `TARGET_CPU=SSE42` | x86-64-v2 class | 6,519 / 6,519 | 990,713,939 | 135,074,318 |
 | Linux, g++ 11.4, `TARGET_CPU=AVX2` | x86-64-v3 class | 6,519 / 6,519 | 990,713,939 | 135,074,318 |
+| Linux, g++ 11.4, `TARGET_CPU=SSE42`, `-static` (the vast build) | x86-64-v2 class | 6,519 / 6,519 | 990,713,939 | 135,074,318 |
 
 The Windows replay also equals the driver's own run (per row, the same verdicts and node counts). The ISA level does
 not change node counts. The Mac build (Apple clang, arm64 NEON) gave the same verdicts and node counts as Windows on
