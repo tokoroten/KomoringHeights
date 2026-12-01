@@ -404,6 +404,24 @@ Differences from Rust and from rules.md, as far as known:
 Example: `pBk6/5G3/S3L4/1+p7/2G6/2L6/9/9/9 b P2rb2g3s4n2l15p 1`: `rulef=2` 15 plies; `rulef=1` 11 plies,
 `7e8d 7a8a 9c8b+ 8a8b 7f7c+ 8b7a P*7b 7a8a P*8b 8a9b 7c8c` (TSUME's main line), about 3.5 M nodes.
 
+### Codex review of 2f310445..024bdab2 (2026-12-01)
+
+Three read-only reviews (pawn-drop rule, MultiPV / maxlen, rule F) traced nine defects from source. Each was run
+against `win-f1m` (024bdab2) before the fix; test_batch checks 19 - 24 and the unit tests `RuleF1Test.TargetLength`
+(other parity, defender root) and `RuleF1Test.DepthGuard` keep them fixed.
+
+| # | Finding | Reproduced on 024bdab2 | Fix |
+|---|---|---|---|
+| 1 | `targetLen` (and `maxlen` + `targetLen`) of the other parity answered `notWithin` | yes: targetLen 6 on the 5-ply EXAMPLE_1, targetLen 1 on a mated defender root | `SolveTarget` lowers L to the root's parity, as `Solve` does; (b) asks two plies below |
+| 2 | A proven F1 mate became `unknown` when the main line did not fit in pvnodes; F1 did not run when a bounded F2 search stopped on its budget | yes: owner example, targetLen 11 at pvnodes 3.54 M (withinTarget yes, verdict unknown); maxlen 11 with nodes 1,000 | the verdict comes from the proof; `mateLen` / `mateLenMinimal` from F1 even without a line; `pvLen` is the printed line's length (the F2 line when F1's is missing); F1 runs on maxlen questions whatever F2 answered |
+| 3 | F1's upper bound was the PV length, not the proven length | no (800 rows of 11 plies or fewer at post=None: no PV shorter than rule F's length) | the upper bound is `SearchResult::Len()` (`ProvenLen()`); the fallback line's length is `pvLen`, not `mateLen` |
+| 4 | A budget-cut `GetMatePath` prefix replaced a complete PV; `endsPawnDrop` from a prefix | no (1,100 budgets around the end of MinLength on 7 fixtures: no incomplete mate PV) | the PV is replaced only by a line that ends in mate (`GetMatePath(..., &complete)`); `endsPawnDrop` only with a complete PV |
+| 5 | A node with more than 110 moves met only by the reconstruction turned a proven answer into an error | no (no tsume position with more than 62 checks found) | the search's overflow and the reconstruction's are kept apart: the latter drops F1's / canonical's result and sets `"pvOverflow": true` |
+| 6 | F1 credit probes could play past the fixed stack (depth 4000) | by construction only | `Oracle::Mate` answers `unknown` at depth 4000 - 16 (`rule_f1::kDepthMargin`), also before the KH nomate hook |
+| 7 | `multipvNodes` was exceeded by F1 / canonical phases (owner example: 3.67 M nodes for a 20,000 total) | yes | one remaining budget for the KH search, F1 and canonical phases (at most about 200 nodes over); the canonical nodes are counted |
+| 8 | After a batch, `go mate` kept maxlen, RuleF2 / rulef=1 and the batch's TT (wrong `nomate` and wrong mate); the TT save tag used the USI option | yes: maxlen 4 / 0, multipv maxlen, ufz=allow, rulef=1 | the batch restores the options it changed (not Threads / USI_Hash), the rules and the searcher's options; the TT rule tag is taken from the rules in effect and the table is cleared at the next search when they differ (saves and loads use the same tag; `USE_TT_SAVE_AND_LOAD` is off in our builds, so that path is not exercised) |
+| 9 | A batch move prefix could drop a pawn on the last rank | yes: `P*5a` answered `nomate` | each prefix move must be in the legal move list |
+
 ### Parity against TSUME's Rust solver (`tsume-tools/parity_rust.py`, 2026-12-01)
 
 **With `rulef=1` (commit 8b035afc; `parity_rust.py --rulef 1`)**:

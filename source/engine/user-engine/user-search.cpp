@@ -50,6 +50,10 @@ komori::rule_f1::Result g_f1_result;
 /// F1 の手数と主線に使ったノード数（oracle の局面 + KomoringHeights の有界探索）と、そのうち KomoringHeights の分
 std::uint64_t g_f1_nodes = 0;
 std::uint64_t g_f1_kh_nodes = 0;
+/// TSUME fork: 問い全体（探索、F1、主線）の局面数の上限（0 = 上限なし）。MultiPV の multipvNodes の残り
+std::uint64_t g_total_cap = 0;
+/// TSUME fork: 探索のあとの手順の組み立て（F1、主線）が、1 局面の手の数の上限を越えた（答えは探索のまま）
+bool g_recon_overflow = false;
 
 /// TSUME fork: まとめ流しの MultiPV で、根を OR node（1）/ AND node（0）と決めて探索する。-1 なら IsPosOrNode の判断
 int g_root_or_override = -1;
@@ -195,42 +199,74 @@ void Thread::search() {
     g_f1_result = komori::rule_f1::Result{};
     g_f1_nodes = 0;
     g_f1_kh_nodes = 0;
+    g_recon_overflow = false;
+    // 探索そのものの手の数の上限越え（答えを "error" にする）。このあとの組み立ての上限越えは別に扱う
+    const bool search_overflow = komori::g_move_overflow.load();
+    // 探索で示した詰みの手数の上限（SearchResult::Len()）。手順の長さ（BestMoves）は、玉方が最長でない応手を選ぶと短く、
+    // 上限にならない
+    const int proven_len = g_searcher.ProvenLen() >= 0 ? g_searcher.ProvenLen()
+                                                       : static_cast<int>(g_searcher.BestMoves().size());
+    // 組み立ての予算: 問い全体の上限（MultiPV の multipvNodes の残り）があれば、その中で。nullopt なら残りが無い
+    const auto phase_budget = [](std::uint64_t budget) -> std::optional<std::uint64_t> {
+      if (g_total_cap == 0) {
+        return budget;
+      }
+      const auto now = Threads.nodes_searched();
+      if (now >= g_total_cap) {
+        return std::nullopt;
+      }
+      const auto left = g_total_cap - now;
+      return budget == 0 ? left : std::min(budget, left);
+    };
     // 規約 F（F1 + F2）: F2 の詰みの手数（または maxlen）以内で、F の手数と主線を決める
-    if (g_f1_mode && Threads.size() == 1 && !komori::g_move_overflow.load()) {
+    if (g_f1_mode && Threads.size() == 1 && !search_overflow) {
       int upper = -1;
       if (result == komori::NodeState::kProven) {
         // F2 で L 手以内に詰むなら、F1 + F2 でも L 手以内に詰む
-        upper = static_cast<int>(g_searcher.BestMoves().size());
-      } else if (g_option.root_max_len >= 0 &&
-                 (result == komori::NodeState::kDisproven || result == komori::NodeState::kRepetition) &&
-                 !komori::g_depth_cutoff.load()) {
-        // F2 では maxlen 手以内に詰まなくても、F1 が無駄合を除くと maxlen 手以内に詰むことがある
+        upper = proven_len;
+      } else if (g_option.root_max_len >= 0 && !komori::g_depth_cutoff.load()) {
+        // F2 では maxlen 手以内に詰まなくても（予算切れでも）、F1 が無駄合を除くと maxlen 手以内に詰むことがある
         upper = g_option.root_max_len;
       }
       if (g_f1_target >= 0) {
         // 有界の問い: F2 の探索の答えによらず、目標の手数 L で (a) L 手以内の詰み、(b) L - 2 手以内の不詰を聞く
         upper = g_f1_target;
       }
-      if (upper >= 0) {
+      const auto budget = phase_budget(g_f1_budget);
+      if (upper >= 0 && budget) {
         const auto before = Threads.nodes_searched();
-        g_f1_result = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), upper, g_f1_budget, g_f1_nodes, true,
+        g_f1_result = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), upper, *budget, g_f1_nodes, true,
                                              false, g_f1_target >= 0);
         g_f1_kh_nodes = Threads.nodes_searched() - before;
         g_f1_tried = true;
+        if (komori::g_move_overflow.load()) {
+          // oracle の手の一覧が切り詰められた: F1 の答えは使えない（探索の答えと F2 の手順のまま）
+          g_f1_result = komori::rule_f1::Result{};
+          g_recon_overflow = true;
+          komori::g_move_overflow.store(false);
+        }
       }
     }
     // 最短と確かめた詰みだけ選び直す（手数 L が最短でないと「攻方は最短、玉方は最長」の手順にならない）
     if (g_canon_mode && !g_f1_mode && Threads.size() == 1 && result == komori::NodeState::kProven &&
-        g_searcher.MinLengthCertified() && !komori::g_depth_cutoff.load()) {
-      const auto before = Threads.nodes_searched();
-      const auto len = static_cast<int>(g_searcher.BestMoves().size());
-      // 主線は docs/rules.md の "Designated main line"（Rust の designated_main_line と同じ、rule_f1.hpp の MainLine）
-      std::uint64_t used = 0;
-      auto r = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), len, g_canon_budget, used, false, true);
-      g_canon_tried = true;
-      g_canon_ok = r.status == komori::rule_f1::Tri::kYes && r.canonical && r.len == len;
-      g_canon_pv = g_canon_ok ? std::move(r.pv) : std::vector<Move>{};
-      g_canon_nodes = Threads.nodes_searched() - before;
+        g_searcher.MinLengthCertified() && !komori::g_depth_cutoff.load() && !search_overflow) {
+      if (const auto budget = phase_budget(g_canon_budget)) {
+        const auto before = Threads.nodes_searched();
+        const auto len = proven_len;
+        // 主線は docs/rules.md の "Designated main line"（Rust の designated_main_line と同じ、rule_f1.hpp の MainLine）
+        std::uint64_t used = 0;
+        auto r = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), len, *budget, used, false, true);
+        g_canon_tried = true;
+        g_canon_ok = r.status == komori::rule_f1::Tri::kYes && r.canonical && r.len == len;
+        if (komori::g_move_overflow.load()) {
+          // 主線の組み立てだけが読んだ局面で手の数の上限を越えた: 詰みの答えはそのまま、手順は KomoringHeights のもの
+          g_canon_ok = false;
+          g_recon_overflow = true;
+          komori::g_move_overflow.store(false);
+        }
+        g_canon_pv = g_canon_ok ? std::move(r.pv) : std::vector<Move>{};
+        g_canon_nodes = Threads.nodes_searched() - before;
+      }
     }
     if (g_cert_mode && Threads.size() == 1) {
       const auto t0 = std::chrono::steady_clock::now();
@@ -290,7 +326,18 @@ void Thread::search() {
 // under ufz=allow that last move is a pawn-drop mate, 打ち歩詰め under the real rule), "twin" (the promotion twin of the
 // check, when it is listed as a mate too), "nodes", "depthCutoff" (only when true)}], "refuted": [{"move", "nodes"}],
 // "unknown": [{"move", "nodes", "depthCutoff" (only when true)}], "unsearched": ["usi", ...] (checks not searched
-// after the stop), "errors": [{"move", "error"}], "ms". Certificates are not made with multipv.
+// after the stop), "errors": [{"move", "error"}], "ms". Certificates are not made with multipv. "endsPawnDrop" is given
+// only with a complete PV. multipvNodes bounds the whole listing, the rulef=1 / pv=canonical phases included.
+//
+// rulef=1 answers: "mateLen" is the length F1 proved (minimal when "mateLenMinimal"), present even when the main line
+// did not fit in pvnodes; "pvLen" is the length of the complete PV printed (the F2 line when F1's main line is missing,
+// so not rule F's length); a MultiPV entry counts the check in both. targetLen / maxlen of the other parity than the
+// root's mean the largest length of the root's parity below them. "pvOverflow": true when only the reconstruction
+// (F1, pv=canonical) met a node with more than 110 moves (the answer stays the search's).
+// The moves of a question are checked against the legal moves (a drop on a dead rank is an error). On exit the batch
+// restores the USI options it changed (except Threads and USI_Hash, applied by isready), the rules (RuleF2,
+// PawnDropMateLegal) and the searcher's options (maxlen); the table is cleared when the next search runs under other
+// rules than those that filled it, and a saved table carries the rules in effect.
 // ---------------------------------------------------------------------------
 namespace {
 /// 根 `root` から `pv` を並べて、どの手も合法で、詰み（rule_f2 なら無駄合だけの局面も詰み）で終わるか
@@ -453,6 +500,18 @@ std::optional<std::string> BatchSetPosition(Position& pos,
   for (const auto& token : moves) {
     const Move m = USI::to_move(pos, token);
     if (m == MOVE_NONE || m == MOVE_NULL || m == MOVE_RESIGN || m == MOVE_WIN) {
+      return "illegal move " + token;
+    }
+    // USI::to_move は打つ手の行き所（歩・香の 1 段目、桂の 1・2 段目）を確かめないので、合法手の一覧で確かめる
+    // （打ち歩詰めの扱いは問いの ufz に従う）
+    bool legal = false;
+    for (const auto& lm : MoveList<LEGAL_ALL>(pos)) {
+      if (lm.move == m) {
+        legal = true;
+        break;
+      }
+    }
+    if (!legal) {
       return "illegal move " + token;
     }
     states->emplace_back();
@@ -652,6 +711,10 @@ struct MpvChild {
   bool f1_tried{false};
   komori::rule_f1::Result f1;
   std::uint64_t f1_nodes{0};
+  /// F1 が詰みを示した（手順が無くても）。f1_len はその手数（子の局面から）
+  bool f1_yes{false};
+  /// 探索・F1・主線の合計（multipvNodes の勘定）
+  std::uint64_t total_nodes{0};
 };
 
 /// 局面 pos（子の局面、AND の根）を、表を消して nodes の予算で探索する
@@ -678,21 +741,32 @@ MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes
   out.canon_tried = g_canon_tried;
   out.canon_ok = g_canon_ok;
   out.canon_nodes = g_canon_nodes;
-  out.nodes = Threads.nodes_searched() - g_canon_nodes - g_f1_kh_nodes;
+  out.total_nodes = Threads.nodes_searched();
+  out.nodes = out.total_nodes - g_canon_nodes - g_f1_kh_nodes;
   out.depth_cutoff = komori::g_depth_cutoff.load();
   out.overflow = komori::g_move_overflow.load();
   out.min_certified = g_searcher.MinLengthCertified();
   if (out.state == komori::NodeState::kProven) {
     out.pv = g_canon_ok ? g_canon_pv : g_searcher.BestMoves();
   }
+  if (g_f1_mode && !g_f1_tried && out.state != komori::NodeState::kProven && g_option.root_max_len >= 0) {
+    // F1 が走らなかった（multipvNodes の残りが無い）: F2 で maxlen 手以内に詰まなくても、F では詰むかもしれない
+    out.state = komori::NodeState::kUnknown;
+  }
   if (g_f1_tried) {
     out.f1_tried = true;
     out.f1 = g_f1_result;
     out.f1_nodes = g_f1_nodes;
     using komori::rule_f1::Tri;
-    if (out.f1.status == Tri::kYes && (out.f1.len == 0 || !out.f1.pv.empty())) {
+    if (out.f1.status == Tri::kYes) {
+      // F1 の詰みの証明が答え。手順は F1 の主線、組み立てが予算切れなら F2 の手順（あれば）
+      out.f1_yes = true;
+      if (out.f1.len == 0 || !out.f1.pv.empty()) {
+        out.pv = out.f1.pv;
+      } else if (out.state != komori::NodeState::kProven) {
+        out.pv.clear();
+      }
       out.state = komori::NodeState::kProven;
-      out.pv = out.f1.pv;
       out.min_certified = out.f1.minimal;
     } else {
       // F の手数が決まらなかった: F2 の手順のまま、最短とは言わない。maxlen の内か外かも言えない
@@ -793,8 +867,11 @@ std::string RunMultiPv(Position& pos,
       continue;
     }
     const Move check = check_moves[i].second;
+    // 探索のあとの F1・主線も、問いの合計の残りの中で
+    g_total_cap = total_nodes != 0 ? total_nodes - used : 0;
     auto child = SearchMpvChild(pos, states, budget);
-    used += child.nodes + child.f1_nodes;
+    g_total_cap = 0;
+    used += child.total_nodes;
     if (child.overflow) {
       errors.emplace_back(checks[i],
                           "more than " + std::to_string(komori::kMaxCheckMovesPerNode) + " moves at a node");
@@ -809,9 +886,10 @@ std::string RunMultiPv(Position& pos,
       mt.full_pv.insert(mt.full_pv.end(), child.pv.begin(), child.pv.end());
       if (mt.complete) {
         mt.hand = HandAfterPv(pos, child.pv, attacker);
+        // 手順の終わりの印は、詰みで終わると確かめた手順だけ（途中で切れた手順の最後の手は詰みの手ではない）
+        const Move last = mt.full_pv.back();
+        mt.ends_pawn_drop = is_drop(last) && move_dropped_piece(last) == PAWN;
       }
-      const Move last = mt.full_pv.back();
-      mt.ends_pawn_drop = is_drop(last) && move_dropped_piece(last) == PAWN;
       mt.child = std::move(child);
       mates.push_back(std::move(mt));
     } else if ((child.state == komori::NodeState::kDisproven || child.state == komori::NodeState::kRepetition) &&
@@ -863,15 +941,24 @@ std::string RunMultiPv(Position& pos,
   for (std::size_t k = 0; k < mates.size(); ++k) {
     const auto& mt = mates[k];
     os << (k ? "," : "") << "{\"move\":" << komori::tjson::Quote(mt.move);
-    if (mt.complete) {
+    if (rulef == 1) {
+      // rulef=1: mateLen は F1 が示した詰みの手数（手順が無くても）。pvLen は載せた手順の長さ（F1 が決まらなければ
+      // F2 の手順）
+      if (mt.child.f1_yes) {
+        os << ",\"mateLen\":" << (mt.child.f1.len + 1);
+      }
+      if (mt.complete) {
+        os << ",\"pvLen\":" << mt.full_pv.size();
+      }
+    } else if (mt.complete) {
       os << ",\"mateLen\":" << mt.full_pv.size();
     }
     // 最短と言えるのは、MinLength が縮め終えたときか、王手した局面で玉方に応手が無いとき（1 手詰）
-    // rulef=1: F1 が小さい手数をすべて退けたときだけ
+    // rulef=1: F1 が小さい手数をすべて退けたときだけ（手順の有無によらない）
     const bool minimal =
-        mt.complete && (rulef == 1 ? mt.child.min_certified
-                                   : !mt.child.depth_cutoff &&
-                                         (mt.child.pv.empty() || (post == "MinLength" && mt.child.min_certified)));
+        rulef == 1 ? mt.child.f1_yes && mt.child.min_certified
+                   : mt.complete && !mt.child.depth_cutoff &&
+                         (mt.child.pv.empty() || (post == "MinLength" && mt.child.min_certified));
     os << ",\"lenMinimal\":" << (minimal ? "true" : "false") << ",\"pvComplete\":" << (mt.complete ? "true" : "false")
        << ",\"pv\":[";
     for (std::size_t j = 0; j < mt.full_pv.size(); ++j) {
@@ -881,7 +968,9 @@ std::string RunMultiPv(Position& pos,
     if (!mt.hand.empty()) {
       os << ",\"hand\":" << komori::tjson::Quote(mt.hand) << ",\"komaAmari\":" << (mt.hand != "-" ? "true" : "false");
     }
-    os << ",\"endsPawnDrop\":" << (mt.ends_pawn_drop ? "true" : "false");
+    if (mt.complete) {
+      os << ",\"endsPawnDrop\":" << (mt.ends_pawn_drop ? "true" : "false");
+    }
     const auto twin = twin_of(mt.move);
     for (const auto& other : mates) {
       if (other.move == twin) {
@@ -890,7 +979,7 @@ std::string RunMultiPv(Position& pos,
       }
     }
     if (rulef == 1) {
-      const bool canonical = mt.child.f1_tried && mt.child.f1.canonical;
+      const bool canonical = mt.complete && mt.child.f1_yes && mt.child.f1.canonical && !mt.child.f1.pv.empty();
       os << ",\"pvCanonical\":" << (canonical ? "true" : "false") << ",\"pvNodes\":" << mt.child.f1_nodes;
     } else if (g_canon_mode) {
       os << ",\"pvCanonical\":" << (mt.child.canon_ok ? "true" : "false") << ",\"pvNodes\":" << mt.child.canon_nodes;
@@ -1052,6 +1141,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     return;
   }
 
+  // まとめ流しが書き換える USI のオプション（抜けるときに戻す。Threads と USI_Hash は isready で効くので、
+  // まとめ流しの値のまま）
+  std::vector<std::pair<std::string, std::string>> saved_options;
+  for (const char* name : {"PvInterval", "PostSearchLevel", "NodesLimit", "ExactNodesLimit"}) {
+    saved_options.emplace_back(name, static_cast<std::string>(Options[name]));
+  }
   Options["Threads"] = std::to_string(threads);
   Options["USI_Hash"] = std::to_string(hash_mb);
   Options["PvInterval"] = std::string("0");
@@ -1069,19 +1164,31 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   // 使った分だけ消すログは 1 スレッド用（通常表のエントリを作る手に共通のロックが無い）
   g_searcher.SetUsedEntryLog(clear_log && threads == 1);
   // どの経路で抜けても、まとめ流し用の状態を戻す（ログは 1 スレッド用なので、後の普通の探索に残さない）
+  // 問いの規則（ufz、rulef）、手数の上限（maxlen、MultiPV の子の上限）、予算、PostSearchLevel は g_option を通して
+  // 探索側（g_searcher）にも写っているので、USI のオプションから読み直して探索側にも渡す。置換表は、規則が変われば
+  // 次の探索の始めに消える（KomoringHeights::NewSearch の規則の印）
   struct BatchStateGuard {
+    std::vector<std::pair<std::string, std::string>>& saved;
     ~BatchStateGuard() {
       g_searcher.SetUsedEntryLog(false);
       g_batch_mode = false;
-      // 打ち歩詰めの扱いと根の決め方は、USI のオプションの値に戻す
+      for (const auto& [name, value] : saved) {
+        Options[name] = value;
+      }
+      g_option.Reload(Options);
+      g_option.silent = false;
+      g_option.root_max_len = -1;
+      komori::g_rule_f2.store(g_option.rule_f2);
       g_pawn_drop_mate_legal = g_option.pawn_drop_mate_legal;
+      g_searcher.SetOption(g_option);
       g_root_or_override = -1;
       g_canon_mode = false;
       g_f1_mode = false;
       g_f1_target = -1;
+      g_total_cap = 0;
       komori::g_rule_f_memo.store(false);
     }
-  } batch_state_guard;
+  } batch_state_guard{saved_options};
   g_option.silent = true;
   g_option.exact_nodes_limit = true;
 
@@ -1244,10 +1351,11 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       // maxlen があるときは「maxlen 手以内には詰まない」だけ
       verdict = extra.maxlen >= 0 ? "notWithin" : "nomate";
     }
-    // rulef=1: F1 の答え。F2 では maxlen 手以内に詰まなくても F では詰むことがある。決まらなければ、言えることだけ言う
+    // rulef=1: F1 の答え。F2 では maxlen 手以内に詰まなくても F では詰むことがある。決まらなければ、言えることだけ言う。
+    // 詰みの答えは F1 の証明で決め、手順があるか（pvComplete）、手数が最短か（mateLenMinimal）は別に言う
     using komori::rule_f1::Tri;
-    const bool f1_mate =
-        g_f1_tried && g_f1_result.status == Tri::kYes && (g_f1_result.len == 0 || !g_f1_result.pv.empty());
+    const bool f1_mate = g_f1_tried && g_f1_result.status == Tri::kYes;
+    const bool f1_line = f1_mate && (g_f1_result.len == 0 || !g_f1_result.pv.empty());
     if (f1_mate) {
       verdict = "mate";
     } else if (g_f1_target >= 0) {
@@ -1295,7 +1403,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       if (g_f1_tried && g_f1_result.within == Tri::kYes) {
         os << ",\"belowTarget\":\"" << tri(g_f1_result.below) << "\"";
       }
-      if (!f1_mate) {
+      if (verdict != "mate") {
         os << ",\"pvNodes\":" << g_f1_nodes;
       }
     }
@@ -1306,11 +1414,24 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       }
       os << "]";
     }
-    if (state == komori::NodeState::kProven || f1_mate) {
-      const auto& best = f1_mate ? g_f1_result.pv : g_canon_ok ? g_canon_pv : g_searcher.BestMoves();
+    if ((state == komori::NodeState::kProven || f1_mate) && verdict == "mate") {
+      static const std::vector<Move> kNoLine;
+      const auto& best = f1_line                                    ? g_f1_result.pv
+                         : state != komori::NodeState::kProven      ? kNoLine
+                         : g_canon_ok                                ? g_canon_pv
+                                                                     : g_searcher.BestMoves();
       // 手順の復元は予算切れで途中で止まることがあるので、根から並べ直して詰みで終わるかを確かめる
       const bool complete = IsCompleteMatePv(pos, best, root_or, rulef != 0);
-      if (complete) {
+      if (rulef == 1) {
+        // mateLen: F1 が示した詰みの手数（mateLenMinimal なら最短）。pvLen: 載せた手順の長さ（F1 の主線が予算切れなら
+        // F2 の手順で、F の手数ではない）
+        if (f1_mate) {
+          os << ",\"mateLen\":" << g_f1_result.len;
+        }
+        if (complete) {
+          os << ",\"pvLen\":" << best.size();
+        }
+      } else if (complete) {
         os << ",\"mateLen\":" << best.size();
       }
       os << ",\"pvComplete\":" << (complete ? "true" : "false") << ",\"pv\":[";
@@ -1320,8 +1441,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       os << "]";
       if (rulef == 1) {
         // F の手数は、小さい手数をすべて退けたときだけ最短。主線は Rust の designated_main_line と同じ選び方
-        os << ",\"mateLenMinimal\":" << (complete && f1_mate && g_f1_result.minimal ? "true" : "false")
-           << ",\"pvCanonical\":" << (complete && f1_mate && g_f1_result.canonical ? "true" : "false")
+        os << ",\"mateLenMinimal\":" << (f1_mate && g_f1_result.minimal ? "true" : "false")
+           << ",\"pvCanonical\":" << (complete && f1_line && g_f1_result.canonical ? "true" : "false")
            << ",\"pvNodes\":" << g_f1_nodes;
       } else if (post == "MinLength") {
         os << ",\"mateLenMinimal\":"
@@ -1330,9 +1451,16 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       if (g_canon_mode && rulef != 1) {
         os << ",\"pvCanonical\":" << (g_canon_ok ? "true" : "false") << ",\"pvNodes\":" << g_canon_nodes;
       }
+    } else if (rulef == 1 && g_f1_tried && target_len < 0) {
+      // F1 が走って詰みと言えなかった（maxlen の問いなど）: F1 の局面数
+      os << ",\"pvNodes\":" << g_f1_nodes;
     }
     if (depth_cutoff) {
       os << ",\"depthCutoff\":true";
+    }
+    if (g_recon_overflow) {
+      // 手順の組み立て（F1、主線）だけが読んだ局面で手の数の上限を越えた。答えは探索のまま、手順は主線でない
+      os << ",\"pvOverflow\":true";
     }
     if (cert && !g_cert_result.kind.empty()) {
       const auto& c = g_cert_result;

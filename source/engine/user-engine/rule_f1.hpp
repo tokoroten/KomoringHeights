@@ -179,6 +179,16 @@ inline std::vector<Move> CaptureForms(const Position& pos, Square s, Square q) {
 }
 
 /// Oracle の表の大きさの上限（エントリ数）。超えそうになったら表を空にする（答えは変わらず、費用だけが変わる）
+/// oracle が局面を進めてよい深さの余白。oracle の 1 段（攻方の手、合駒と取る手）と近道の KomoringHeights の展開は
+/// 局面を数手進めるので、深さが kDepthMax - kDepthMargin に達した局面では問いを kUnknown にする（Node の固定長の
+/// 手の列を越えない。規約 F の取る手の確かめは同じ手数の問いのまま局面を進めるので、手数の上限だけでは深さを抑えられない）
+inline constexpr int kDepthMargin = 16;
+
+/// 局面 n から先を、oracle や近道が進めてよいか
+inline bool DepthLeft(const Node& n) {
+  return n.GetDepth() + kDepthMargin < kDepthMax;
+}
+
 struct OracleCaps {
   std::size_t table{1U << 20};  ///< 局面ごとの手数の範囲（1 エントリ約 48 バイト）
   std::size_t moves{1U << 18};  ///< 局面ごとの手の一覧（1 エントリ約 160 バイト）
@@ -222,7 +232,7 @@ class Oracle {
 
   /// 局面 n が手数によらず詰まないと分かるか（Nomate の近道。答えは表にも入れる）
   bool KnownNomate(Node& n) {
-    if (!nomate_ || (stop_ && stop_())) {
+    if (!nomate_ || (stop_ && stop_()) || !DepthLeft(n)) {
       return false;
     }
     if (!nomate_(n)) {
@@ -237,11 +247,17 @@ class Oracle {
 
   std::uint64_t Nodes() const { return nodes_; }
   bool Exhausted() const { return exhausted_; }
+  /// 深さの上限で答えなかった問いがあったか
+  bool DepthCutoff() const { return depth_cutoff_; }
 
   /// n（攻方・玉方どちらの手番でも）が bound 手以内に詰むか
   Tri Mate(Node& n, int bound) {
     if (bound < 0) {
       return Tri::kNo;
+    }
+    if (!DepthLeft(n)) {
+      depth_cutoff_ = true;
+      return Tri::kUnknown;  // 深さの上限: 答えない（表にも入れない）
     }
     const Key key = n.GetKey();
     auto it = table_.find(key);
@@ -574,6 +590,7 @@ class Oracle {
   std::unordered_map<Key, std::shared_ptr<const MoveVec>> moves_;
   std::uint64_t nodes_{0};
   bool exhausted_{false};
+  bool depth_cutoff_{false};
   std::unordered_map<Key, Entry> table_;
 };
 
@@ -607,8 +624,13 @@ class MainLine {
   Result SolveTarget(Node& n, int target) {
     Result out;
     const int parity = n.IsOrNode() ? 1 : 0;
-    if (target < parity || (target - parity) % 2 != 0) {
-      out.status = Tri::kNo;  // 手番と手数の偶奇が合わない: その手数の詰みはない
+    // 手番と偶奇の合わない目標は、それ以下で最大の手番の偶奇の手数にする（L 手以内の詰みは L - 1 手以内の詰み。
+    // Solve と同じ）。(b) はその 2 手下（もとの L - 2 手以内と同じ）
+    if (target >= parity && (target - parity) % 2 != 0) {
+      --target;
+    }
+    if (target < parity) {
+      out.status = Tri::kNo;
       out.within = Tri::kNo;
       return out;
     }

@@ -121,19 +121,21 @@ std::pair<Move, MateLen> LookUpMaxDisprovenAndNode(tt::TranspositionTable& tt, N
   return {best_move, best_proven_len};
 }
 /// 探索結果を変える規則の印（置換表ファイルの印と、規則が変わったときの表の消去に使う）
-/// RuleF2 が 2、打ち歩詰めを合法とする規則（PawnDropMateLegal）が 4
-std::uint64_t RuleTag(const EngineOption& option) {
-  return (option.rule_f2 ? 2 : 0) | (option.pawn_drop_mate_legal ? 4 : 0);
+/// RuleF2 が 2、打ち歩詰めを合法とする規則（PawnDropMateLegal）が 4。
+/// TSUME fork: USI のオプションではなく、いま探索が使う規則（g_rule_f2、g_pawn_drop_mate_legal）から作る。tsume-batch は
+/// 問いごとに規則を変えるので、オプションの値で印を付けると、別の規則の証明を保存したり使ったりする
+std::uint64_t RuleTag() {
+  return (g_rule_f2.load(std::memory_order_relaxed) ? 2 : 0) | (g_pawn_drop_mate_legal ? 4 : 0);
 }
 }  // namespace
 
 void KomoringHeights::Init(const EngineOption& option, std::uint32_t num_threads) {
   option_ = option;
   tt_.Resize(option_.hash_mb);
-  if (tt_rule_tag_ != RuleTag(option_)) {
+  if (tt_rule_tag_ != RuleTag()) {
     // 無駄合の扱いが変わると、以前の探索結果は使えない
     tt_.Clear();
-    tt_rule_tag_ = RuleTag(option_);
+    tt_rule_tag_ = RuleTag();
   }
   expansion_list_.resize(num_threads);
   expansion_list_.shrink_to_fit();
@@ -144,7 +146,7 @@ void KomoringHeights::Init(const EngineOption& option, std::uint32_t num_threads
     std::ifstream ifs(tt_read_path, std::ios::binary);
     if (ifs) {
       sync_cout << "info string load_path: " << tt_read_path << sync_endl;
-      if (!tt_.Load(ifs, RuleTag(option_))) {
+      if (!tt_.Load(ifs, RuleTag())) {
         // 印の無い古い形式か、無駄合の扱い（RuleF2）や打ち歩詰めの扱い（PawnDropMateLegal）が違う表は使わない
         sync_cout << "info string error: ignored " << tt_read_path
                   << " (old format or saved with another RuleF2 / PawnDropMateLegal)"
@@ -163,6 +165,11 @@ void KomoringHeights::NewSearch(const Position& n, bool is_root_or_node) {
   auto& nn = const_cast<Position&>(n);
   const Node node{nn, is_root_or_node};
 
+  // TSUME fork: 表を作ったときと規則が違えば（tsume-batch のあとの go mate など）、表を消す
+  if (tt_rule_tag_ != RuleTag()) {
+    tt_.Clear();
+    tt_rule_tag_ = RuleTag();
+  }
   tt_.NewSearch();
   monitor_.NewSearch(tt_.Capacity(), option_.pv_interval, option_.nodes_limit, option_.exact_nodes_limit);
   best_moves_.clear();
@@ -186,7 +193,7 @@ NodeState KomoringHeights::Search(const Position& n, bool is_root_or_node) {
     std::ofstream ofs(tt_write_path, std::ios::binary);
     if (ofs) {
       sync_cout << "info string save_path: " << tt_write_path << sync_endl;
-      tt_.Save(ofs, RuleTag(option_));
+      tt_.Save(ofs, RuleTag());
     }
   }
 #endif  // defined(USE_TT_SAVE_AND_LOAD)
@@ -213,6 +220,7 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
   // TSUME fork: 最短手数を確かめ終えたか（MinLength で、予算切れでなく、短い詰みの不詰を示して終えたとき）
   if (tl_thread_id == 0) {
     min_length_certified_ = false;
+    proven_len_ = -1;
   }
 
   for (Depth i = 0; i < kDepthMax; ++i) {
@@ -237,6 +245,7 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
       // len 以下の手数の詰みが帰ってくるはず
       KOMORI_PRECONDITION(result.Len().Len() <= len.Len());
       if (tl_thread_id == 0) {
+        proven_len_ = static_cast<int>(std::min<std::uint32_t>(result.Len().Len(), static_cast<std::uint32_t>(kDepthMax)));
         best_moves_ = pv_list_.BestMoves();
         if (!option_.silent) {
           sync_cout << CurrentInfo() << "# " << OrdinalNumber(i + 1) << " result: mate in " << best_moves_.size()
@@ -267,9 +276,11 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
       if (proved_once) {
         len = len + 2;
         if (tl_thread_id == 0) {
-          // TSUME fork: 手順の復元が途中で切れたら（空なら）、前の詰み手順を残す
-          auto path = GetMatePath(n, len, true);
-          if (!path.empty()) {
+          // TSUME fork: 手順の復元が予算切れで途中で切れたら（詰みで終わらなければ）、前の詰み手順を残す。
+          // 途中までの手順で置き換えると、完全な手順が失われ、手順の終わり（打ち歩で終わるか）も誤る
+          bool complete = false;
+          auto path = GetMatePath(n, len, true, &complete);
+          if (complete) {
             best_moves_ = std::move(path);
             const auto final_result = SearchResult::MakeFinal<true>(n.OrHand(), len - 1, result.Amount());
             pv_list_.Update(best_moves_[0], final_result, 0, best_moves_);
@@ -505,7 +516,7 @@ SearchResult KomoringHeights::SearchImpl(Node& n, PnDn thpn, PnDn thdn, MateLen 
   return curr_result;
 }
 
-std::vector<Move> KomoringHeights::GetMatePath(Node& n, MateLen len, bool exact) {
+std::vector<Move> KomoringHeights::GetMatePath(Node& n, MateLen len, bool exact, bool* complete) {
   std::vector<Move> best_moves;
   pv_search_ = true;
   while (len.Len() > 0) {
@@ -531,6 +542,10 @@ std::vector<Move> KomoringHeights::GetMatePath(Node& n, MateLen len, bool exact)
   }
   pv_search_ = false;
 
+  if (complete != nullptr) {
+    // 玉方の手番で、応手（KomoringHeights の手生成: RuleF2 なら無駄合を除く）が無い局面で終われば詰み
+    *complete = !n.IsOrNode() && n.Pos().in_check() && MovePicker{n}.size() == 0;
+  }
   RollBack(n, best_moves);
   return best_moves;
 }

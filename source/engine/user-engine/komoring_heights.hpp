@@ -64,6 +64,9 @@ class KomoringHeights {
   const std::vector<Move>& BestMoves() const { return best_moves_; }
   /// TSUME fork: 直前の探索が最短手数を確かめ終えたか（PostSearchLevel=MinLength で、予算切れでないとき）
   bool MinLengthCertified() const { return min_length_certified_; }
+  /// TSUME fork: 最後の探索で示した詰みの手数の上限（SearchResult::Len()。詰みを示していなければ -1）。
+  /// BestMoves() は手順の復元なので、玉方が最長でない応手を選ぶとこれより短いことがある
+  int ProvenLen() const { return proven_len_; }
 
   /**
    * @brief Search() の準備を行う。探索開始直前に main_thread から呼び出すこと。
@@ -169,7 +172,8 @@ class KomoringHeights {
    * @return 詰み手順
    * @pre メインスレッドから呼び出すこと
    */
-  std::vector<Move> GetMatePath(Node& n, MateLen len, bool exact = false);
+  /// TSUME fork: complete が null でなければ、手順が詰み（玉方の手番で応手が無い局面）で終わったかを書く
+  std::vector<Move> GetMatePath(Node& n, MateLen len, bool exact = false, bool* complete = nullptr);
 
   /// TSUME fork: 局面 `n` を `len` 手以内の詰みかどうか、置換表の上で有界に探索する（RuleF1Solve の近道）
   SearchResult ProveWithin(Node& n, MateLen len);
@@ -218,6 +222,7 @@ class KomoringHeights {
 
   tt::TranspositionTable tt_;         ///< 置換表
   bool min_length_certified_{false};  ///< TSUME fork: MinLengthCertified() の値
+  int proven_len_{-1};                ///< TSUME fork: ProvenLen() の値
   std::uint64_t tt_rule_tag_{0};      ///< 置換表の中身を作った規則の印（RuleF2）。変わったら表を消す
   EngineOption option_;               ///< エンジンオプション
   bool pv_search_{false};             ///< 現在PV探索中かどうか

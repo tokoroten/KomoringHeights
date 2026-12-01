@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -180,13 +181,58 @@ TEST_F(RuleF1Test, TargetLength) {
   EXPECT_TRUE(r9.minimal);
   EXPECT_EQ(Usi(r9.pv), Usi(r5.pv));
 
-  EXPECT_EQ(solve(4).status, Tri::kNo);  // 攻方の手番で偶数手: その手数の詰みはない
+  // 手番と偶奇の合わない目標は、それ以下で最大の偶奇の合う手数と同じ（6 手以内の詰みは 5 手以内の詰み。(b) は 4 手以内）
+  const auto r6 = solve(6);
+  EXPECT_EQ(r6.within, Tri::kYes);
+  EXPECT_EQ(r6.below, Tri::kNo);
+  EXPECT_EQ(r6.len, 5);
+  EXPECT_TRUE(r6.minimal);
+  EXPECT_EQ(Usi(r6.pv), Usi(r5.pv));
+  const auto r4 = solve(4);  // 3 手以内: 詰まない
+  EXPECT_EQ(r4.within, Tri::kNo);
+  EXPECT_EQ(r4.status, Tri::kNo);
+  {
+    // 玉方の手番で、すでに詰んでいる（0 手）局面を 1 手で聞く: 0 手以内の詰み
+    TestNode d{"4k4/4G4/4P4/9/9/9/9/9/9 w 2r2b3g4s4n4l17p 1", false};
+    komori::rule_f1::Oracle oracle{0};
+    komori::rule_f1::MainLine builder{oracle, 100000};
+    const auto r1 = builder.SolveTarget(*d, 1);
+    EXPECT_EQ(r1.within, Tri::kYes);
+    EXPECT_EQ(r1.len, 0);
+    EXPECT_TRUE(r1.minimal);
+  }
 
   TestNode n{sfen, true};
   komori::rule_f1::Oracle tiny{1};
   komori::rule_f1::MainLine builder{tiny, 100000};
   const auto ru = builder.SolveTarget(*n, 5);
   EXPECT_EQ(ru.within, Tri::kUnknown);  // (a) の予算切れ
+}
+// 深さの上限: oracle は Node の固定長の手の列を越えて局面を進めない（深さ kDepthMax - kDepthMargin の局面の問いは
+// kUnknown。規約 F の取る手の確かめは同じ手数のまま局面を進めるので、手数の上限だけでは深さが抑えられない）
+TEST_F(RuleF1Test, DepthGuard) {
+  const std::string sfen = "4k4/9/4P4/9/9/9/9/9/9 b G2r2b3g4s4n4l17p 1";  // G*5b の 1 手詰
+  Position p;
+  StateInfo si;
+  p.set(sfen, &si, Threads[0]);
+  const Depth edge = komori::kDepthMax - komori::rule_f1::kDepthMargin;
+  // Node は手の列を固定長で持つ（数 MB）のでヒープに置く
+  auto deep_ptr = std::make_unique<komori::Node>(p, true, 0, edge);
+  auto& deep = *deep_ptr;
+  komori::rule_f1::Oracle cut{0};
+  EXPECT_EQ(cut.Mate(deep, 1), Tri::kUnknown);
+  EXPECT_TRUE(cut.DepthCutoff());
+  EXPECT_EQ(deep.GetDepth(), edge);
+  EXPECT_EQ(cut.Mate(deep, 1), Tri::kUnknown);  // kUnknown は表に入れない
+  // 2 手手前なら（王手と、玉方の局面）答える
+  auto shallow_ptr = std::make_unique<komori::Node>(p, true, 0, edge - 2);
+  auto& shallow = *shallow_ptr;
+  komori::rule_f1::Oracle ok{0};
+  EXPECT_EQ(ok.Mate(shallow, 1), Tri::kYes);
+  EXPECT_FALSE(ok.DepthCutoff());
+  komori::rule_f1::MainLine builder{cut, 100000};
+  const auto r = builder.Solve(deep, 1);
+  EXPECT_EQ(r.status, Tri::kUnknown);
 }
 // 純粋な詰みの優越（Rust の pure-mate dominance）: 同じ盤面と手番で、攻方の持ち駒が多い局面は、表から詰みと答える
 TEST_F(RuleF1Test, PureMateDominance) {
