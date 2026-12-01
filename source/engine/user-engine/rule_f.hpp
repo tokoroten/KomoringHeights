@@ -37,6 +37,8 @@ inline std::atomic<bool> g_rule_f2{false};
 /// TSUME fork: F2 の「無駄合だけで詰んでいるか」を局面（持ち駒こみのハッシュ）ごとに覚えるか（rulef=1 のときだけ。
 /// 答えは局面だけで決まるので、覚えても答えは変わらない。rulef=2 のノード数を前と同じに保つため、既定 off）
 inline std::atomic<bool> g_rule_f_memo{false};
+/// その覚えのエントリ数の上限（超えそうになったら空にする。rulef=1 では USI_Hash から決める）
+inline std::atomic<std::size_t> g_rule_f_memo_cap{1U << 20};
 
 namespace rule_f {
 /// IsFutileMated の覚え（スレッドごと）。打ち歩詰めの扱いを変えたら Clear する
@@ -132,7 +134,7 @@ inline bool IsFutileMated(Position& pos, int depth) {
     return it->second;
   }
   const bool v = IsFutileMatedImpl(pos, depth);
-  if (memo.size() >= (1U << 20)) {
+  if (memo.size() >= g_rule_f_memo_cap.load(std::memory_order_relaxed)) {
     memo.clear();
   }
   memo.emplace(key, v);

@@ -548,9 +548,24 @@ namespace {
 constexpr int kF1ShortcutMinBound = 7;
 /// 近道 1 回の KomoringHeights のノード数の上限（詰みが早く見つからなければ近道はあきらめる。答えは変わらない）
 constexpr std::uint64_t kF1ShortcutNodes = 1000;
+/// 主線の正しい手 C(n) を集めるとき、王手のあとの局面が F2 で「そもそも詰まない」かを KomoringHeights で確かめる
+/// 1 回のノード数の上限
+constexpr std::uint64_t kF1NomateNodes = 2000;
 /// MainLine が組み立てる節の数の上限（超えたら、USI の順の貪欲な手順にする）
 constexpr std::size_t kF1GraphCap = 200000;
 }  // namespace
+
+rule_f1::Oracle::Caps RuleF1Caps(std::uint64_t hash_mb) {
+  // F1 の表は USI_Hash に合わせる: 局面の表に 1/8（最低 2^22 エントリ、約 200 MB）、手の一覧に 1/16（最低 2^18、
+  // 約 40 MB）。F2 の判定の覚えに 1/16（最低 2^20、約 50 MB）、主線の組み立てに約 40 MB。これで rulef=1 の追加の
+  // メモリは max(USI_Hash / 4, 約 290 MB) と約 40 MB を超えない（予算 pvnodes によらない）。最低の大きさは、表が
+  // 小さいと消しては作り直すことになり、例の図（11 手）で pvNodes が 355 万から 799 万に増えたため
+  const std::uint64_t bytes = std::max<std::uint64_t>(hash_mb, 16) << 20;
+  rule_f1::Oracle::Caps caps;
+  caps.table = std::max<std::size_t>(static_cast<std::size_t>(bytes / 8 / 48), std::size_t{1} << 22);
+  caps.moves = std::max<std::size_t>(static_cast<std::size_t>(bytes / 16 / 160), std::size_t{1} << 18);
+  return caps;
+}
 
 rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
                                              bool is_root_or_node,
@@ -558,7 +573,8 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
                                              std::uint64_t extra_nodes,
                                              std::uint64_t& nodes_out,
                                              bool f1,
-                                             bool len_known) {
+                                             bool len_known,
+                                             bool target) {
   auto& nn = const_cast<Position&>(root);
   Node n{nn, is_root_or_node};
   // ノード数は KomoringHeights と同じ数え方（局面を進めた回数。oracle の局面も、近道の探索も、F2 の判定も入る）
@@ -592,6 +608,13 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
           }
           return Tri::kUnknown;
         }
+        // 不詰: 規約 F は詰むかどうかを変えない（rules.md、rule F: 長さだけを変える）。F2 で手数によらず詰まない
+        // （置換表の不詰の長さが上限、または上限の手数の有界探索の不詰。千日手による不詰は経路に依るので使わない）なら、
+        // F1 + F2 でもどの手数でも詰まない。間違った王手の「詰まない」を全幅で確かめずに済む（v2 のゲートの 3 行では、
+        // 根の間違った王手 1 つを oracle で退けるのに 175 万の問いを使っていた。KH の不詰は 437 ノード）
+        if (disproven_len >= kDepthMaxMateLen) {
+          return Tri::kNo;
+        }
         // 小さい手数は oracle が自分で調べる。F2 で bound 手以内に詰まないと分かっていれば、探索しても詰みは出ない
         if (bound < kF1ShortcutMinBound || len <= disproven_len) {
           return Tri::kUnknown;
@@ -614,9 +637,24 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
         const int p = clip(proven_len.Len());
         return std::make_pair(d, p);
       },
-      f1};
+      f1,
+      RuleF1Caps(option_.hash_mb),
+      // 「そもそも詰まない」: 規約 F は詰むかどうかを変えないので、F2 で手数によらず詰まない局面は F でも詰まない
+      // （千日手による不詰は経路に依るので使わない）。主線の C(n) で、間違った王手を全幅で退けずに済む
+      [this, limit](Node& x) {
+        const auto query = tt_.BuildQuery(x);
+        if (query.FinalRange().first >= kDepthMaxMateLen) {
+          return true;
+        }
+        const auto now = Threads.nodes_searched();
+        monitor_.SetMoveLimit(std::min(limit, now + kF1NomateNodes));
+        const auto r = ProveWithin(x, kDepthMaxMateLen);
+        monitor_.SetMoveLimit(limit);
+        return r.IsFinal() && r.Dn() == 0 && r.GetNodeState() == NodeState::kDisproven;
+      }};
   rule_f1::MainLine builder{oracle, kF1GraphCap};
-  auto result = builder.Solve(n, upper, len_known);
+  // target: upper は目標の手数（有界の問い。手数を下から探さない）
+  auto result = target ? builder.SolveTarget(n, upper) : builder.Solve(n, upper, len_known);
   pv_search_ = false;
   nodes_out = Threads.nodes_searched() - start;
   return result;

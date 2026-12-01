@@ -178,12 +178,19 @@ inline std::vector<Move> CaptureForms(const Position& pos, Square s, Square q) {
   return out;
 }
 
+/// Oracle の表の大きさの上限（エントリ数）。超えそうになったら表を空にする（答えは変わらず、費用だけが変わる）
+struct OracleCaps {
+  std::size_t table{1U << 20};  ///< 局面ごとの手数の範囲（1 エントリ約 48 バイト）
+  std::size_t moves{1U << 18};  ///< 局面ごとの手の一覧（1 エントリ約 160 バイト）
+};
+
 /// 規約 F（F1 + F2）での「b 手以内に詰むか」の oracle（Rust `Solver::oracle`）
 class Oracle {
  public:
   using MoveVec = std::vector<Move>;
-  /// 外から「b 手以内に詰むか」を言える近道（kUnknown は何も言わない）。f1 では kYes だけを返すこと
-  /// （F2 の詰みは F でも詰みだが、F2 の不詰は F の不詰ではない）
+  /// 外から「b 手以内に詰むか」を言える近道（kUnknown は何も言わない）。f1 では、kYes は F2 で b 手以内の詰み
+  /// （F でも詰む）、kNo は F2 で手数によらず詰まないとき（規約 F は詰むかどうかを変えない）だけ。F2 で b 手以内に
+  /// 詰まないことは、F で b 手以内に詰まないことを意味しない
   using Shortcut = std::function<Tri(Node& n, int bound)>;
   /// 打ち切りの判定（true で予算切れ）
   using Stop = std::function<bool()>;
@@ -191,15 +198,42 @@ class Oracle {
   /// 分からなければ (-1, INT_MAX)。順を変えるだけで、答えは変わらない（予算が足りれば）
   using Hint = std::function<std::pair<int, int>(Node& n, Move m)>;
 
+  using Caps = OracleCaps;
+  /// 局面が手数によらず詰まないと外から言えるか（true なら確か、false は何も言わない）
+  using Nomate = std::function<bool(Node& n)>;
+
   /// f1: 規約 F の F1（credit line）を使うか。false なら応手は MovePicker のまま（rulef=2 なら F2、rulef=0 なら規約 F なし）
-  Oracle(std::uint64_t node_budget, Shortcut shortcut = {}, Stop stop = {}, Hint hint = {}, bool f1 = true)
+  Oracle(std::uint64_t node_budget,
+         Shortcut shortcut = {},
+         Stop stop = {},
+         Hint hint = {},
+         bool f1 = true,
+         Caps caps = Caps{},
+         Nomate nomate = {})
       : budget_{node_budget},
         shortcut_{std::move(shortcut)},
         stop_{std::move(stop)},
         hint_{std::move(hint)},
-        f1_{f1} {}
+        f1_{f1},
+        caps_{caps},
+        nomate_{std::move(nomate)} {}
 
   bool F1() const { return f1_; }
+
+  /// 局面 n が手数によらず詰まないと分かるか（Nomate の近道。答えは表にも入れる）
+  bool KnownNomate(Node& n) {
+    if (!nomate_ || (stop_ && stop_())) {
+      return false;
+    }
+    if (!nomate_(n)) {
+      return false;
+    }
+    if (table_.size() >= caps_.table && table_.find(n.GetKey()) == table_.end()) {
+      table_.clear();
+    }
+    table_[n.GetKey()].refuted_max = std::numeric_limits<int>::max() - 1;
+    return true;
+  }
 
   std::uint64_t Nodes() const { return nodes_; }
   bool Exhausted() const { return exhausted_; }
@@ -213,10 +247,23 @@ class Oracle {
     auto it = table_.find(key);
     if (it != table_.end()) {
       if (bound >= it->second.mate_min) {
+        pure_ = bound >= it->second.pure_min;
         return Tri::kYes;
       }
       if (bound <= it->second.refuted_max) {
         return Tri::kNo;
+      }
+    }
+    // 純粋な詰み（無駄合を 1 つも除かずに示した詰み）の優越（Rust の pure-mate dominance）: 盤面と手番が同じで、
+    // 攻方の持ち駒が同じか多い局面が b' <= bound 手以内に純粋に詰むなら、この局面も bound 手以内に詰む
+    const Key board = n.BoardKey();
+    const Hand hand = n.OrHand();
+    if (const auto d = dominance_.find(board); d != dominance_.end()) {
+      for (const auto& [held, b] : d->second) {
+        if (b <= bound && hand_is_equal_or_superior(hand, held)) {
+          pure_ = true;
+          return Tri::kYes;
+        }
       }
     }
     if ((budget_ != 0 && nodes_ >= budget_) || (stop_ && stop_())) {
@@ -224,15 +271,25 @@ class Oracle {
       return Tri::kUnknown;
     }
     ++nodes_;
+    pure_ = false;
     const Tri r = n.IsOrNode() ? Attack(n, bound) : Defense(n, bound);
+    const bool pure = r == Tri::kYes && pure_;
     if (r != Tri::kUnknown) {
+      if (table_.size() >= caps_.table && table_.find(key) == table_.end()) {
+        table_.clear();  // 上限: 空にして続ける（決定的）
+      }
       auto& e = table_[key];
       if (r == Tri::kYes) {
         e.mate_min = std::min(e.mate_min, bound);
+        if (pure) {
+          e.pure_min = std::min(e.pure_min, bound);
+          RecordDominance(board, hand, bound);
+        }
       } else {
         e.refuted_max = std::max(e.refuted_max, bound);
       }
     }
+    pure_ = pure;
     return r;
   }
 
@@ -258,7 +315,30 @@ class Oracle {
   struct Entry {
     int mate_min{std::numeric_limits<int>::max()};
     int refuted_max{-1};
+    int pure_min{std::numeric_limits<int>::max()};  ///< 純粋に詰むと分かった最小の手数
   };
+
+  /// 盤面ごとに覚える (攻方の持ち駒, 純粋に詰む最小の手数) の数（古いものから捨てる）。Rust と同じ
+  static constexpr std::size_t kDominanceEntries = 32;
+  /// 優越の表が覚える盤面の数の上限（超えたら空にする）。Rust の DOMINANCE_BOARD_CAP と同じ
+  static constexpr std::size_t kDominanceBoards = (std::size_t{1} << 17) / 8 * 7;
+
+  void RecordDominance(Key board, Hand hand, int bound) {
+    if (dominance_.size() >= kDominanceBoards && dominance_.find(board) == dominance_.end()) {
+      dominance_.clear();
+    }
+    auto& entries = dominance_[board];
+    for (auto& [held, b] : entries) {
+      if (held == hand) {
+        b = std::min(b, bound);
+        return;
+      }
+    }
+    if (entries.size() >= kDominanceEntries) {
+      entries.erase(entries.begin());
+    }
+    entries.emplace_back(hand, bound);
+  }
 
   Tri Child(Node& n, Move m, int bound) {
     n.DoMove(m);
@@ -268,13 +348,16 @@ class Oracle {
   }
 
   /// 表だけで分かる答え（分からなければ kUnknown）
-  Tri Known(Key key, int bound) const {
+  Tri Known(Key key, int bound, bool* pure = nullptr) const {
     if (bound < 0) {
       return Tri::kNo;
     }
     const auto it = table_.find(key);
     if (it != table_.end()) {
       if (bound >= it->second.mate_min) {
+        if (pure != nullptr) {
+          *pure = bound >= it->second.pure_min;
+        }
         return Tri::kYes;
       }
       if (bound <= it->second.refuted_max) {
@@ -290,7 +373,7 @@ class Oracle {
     if (const auto it = moves_.find(key); it != moves_.end()) {
       return it->second;
     }
-    if (moves_.size() >= kMovesCap) {
+    if (moves_.size() >= caps_.moves) {
       moves_.clear();  // 呼び手の持つ shared_ptr は生きたまま
     }
     auto moves = std::make_shared<const MoveVec>(SortedMoveList(n));
@@ -323,23 +406,29 @@ class Oracle {
     const auto moves_ptr = Moves(n);
     const auto& moves = *moves_ptr;
     for (const Move m : moves) {
-      if (Known(n.KeyAfter(m), bound - 1) == Tri::kYes) {
+      bool pure = false;
+      if (Known(n.KeyAfter(m), bound - 1, &pure) == Tri::kYes) {
+        pure_ = pure;
         return Tri::kYes;
       }
     }
     if (shortcut_ && (bound >= 3 || !f1_)) {
       const Tri t = shortcut_(n, bound);
       if (t != Tri::kUnknown) {
+        pure_ = false;  // 近道の詰みは F2 の証明（無駄合を除いているかもしれない）
         return t;
       }
     }
     Tri result = Tri::kNo;
+    bool pure = false;
     for (const auto i : Order(n, moves, true, bound)) {
       result = Or3(result, Child(n, moves[i], bound - 1));
       if (result == Tri::kYes) {
+        pure = pure_;
         break;
       }
     }
+    pure_ = pure;
     return result;
   }
 
@@ -361,7 +450,9 @@ class Oracle {
     const auto replies_ptr = Moves(n);
     const auto& replies = *replies_ptr;
     if (replies.empty()) {
-      // 応手が無い（RuleF2 では、無駄合だけの局面も応手が無い）。王手されていなければ詰みではない
+      // 応手が無い（RuleF2 では、無駄合だけの局面も応手が無い）。王手されていなければ詰みではない。
+      // 合法手がまったく無い詰みだけが純粋（F2 で無駄合を除いた詰みは純粋でない）
+      pure_ = MoveList<LEGAL_ALL>(n.Pos()).size() == 0;
       return n.Pos().in_check() ? Tri::kYes : Tri::kNo;
     }
     if (bound <= 0) {
@@ -370,6 +461,7 @@ class Oracle {
     if (!f1_ && shortcut_) {
       const Tri t = shortcut_(n, bound);
       if (t != Tri::kUnknown) {
+        pure_ = false;
         return t;
       }
     }
@@ -381,12 +473,16 @@ class Oracle {
         }
       }
       Tri result = Tri::kYes;
+      bool pure = true;
       for (const auto i : Order(n, replies, false, bound)) {
         result = And3(result, Child(n, replies[i], bound - 1));
+        pure = pure && pure_;
         if (result == Tri::kNo) {
           break;
         }
       }
+      // F2 が応手を除いていたら純粋でない
+      pure_ = result == Tri::kYes && pure && MoveList<LEGAL_ALL>(n.Pos()).size() == replies.size();
       return result;
     }
     return CreditLineNode(n, replies, line, bound);
@@ -400,6 +496,7 @@ class Oracle {
       return Tri::kNo;
     }
     Tri result = Tri::kYes;
+    bool pure = true;  // 無駄合（F1）を 1 つも使わず、子がどれも純粋に詰む
     // 打つ手でない応手（USI の順では打つ手より先）。どれかが表で詰まないと分かれば、それで決まる
     for (const Move m : replies) {
       if (!line.Interposes(m) && Known(n.KeyAfter(m), bound - 1) == Tri::kNo) {
@@ -412,6 +509,7 @@ class Oracle {
         continue;
       }
       result = And3(result, Child(n, m, bound - 1));
+      pure = pure && pure_;
       if (result == Tri::kNo) {
         return Tri::kNo;
       }
@@ -430,16 +528,19 @@ class Oracle {
           have_witness = true;
         }
         if (And3(credit, witness) == Tri::kYes) {
+          pure = false;
           continue;  // 無駄合（F1）
         }
       }
       const Tri child = Child(n, m, bound - 1);
+      pure = pure && child == Tri::kYes && pure_;
       const Tri saved = credit == Tri::kNo ? Tri::kNo : And3(credit, have_witness ? witness : Tri::kUnknown);
       result = And3(result, Or3(child, saved));
       if (result == Tri::kNo) {
         return Tri::kNo;
       }
     }
+    pure_ = result == Tri::kYes && pure;
     return result;
   }
 
@@ -458,13 +559,18 @@ class Oracle {
     return result;
   }
 
-  static constexpr std::size_t kMovesCap = 1U << 20;
 
   std::uint64_t budget_;
   Shortcut shortcut_;
   Stop stop_;
   Hint hint_;
   bool f1_;
+  Caps caps_;
+  Nomate nomate_;
+  /// 最後に返した kYes が純粋な詰みか（無駄合を 1 つも除かずに示した詰み）
+  bool pure_{false};
+  /// 純粋な詰みの優越の表: 盤面（手番込み）→ (攻方の持ち駒, 純粋に詰む最小の手数)
+  std::unordered_map<Key, std::vector<std::pair<Hand, int>>> dominance_;
   std::unordered_map<Key, std::shared_ptr<const MoveVec>> moves_;
   std::uint64_t nodes_{0};
   bool exhausted_{false};
@@ -481,12 +587,68 @@ struct Result {
   std::vector<Move> pv;
   /// pv が主線（Rust `designated_main_line` と同じ選び方）か。false なら、予算切れで USI の順の貪欲な手順
   bool canonical{false};
+  /// SolveTarget だけ: (a) 目標の手数 L 以内に詰むか、(b) L - 2 手以内に詰むか（kNo なら L が最短の証明）
+  Tri within{Tri::kUnknown};
+  Tri below{Tri::kUnknown};
 };
 
 /// 規約 F の詰み手数と主線（Rust `construct.rs` の組み立てと `exact.rs` の `designated_main_line`）
 class MainLine {
  public:
   MainLine(Oracle& oracle, std::size_t node_cap) : oracle_{oracle}, node_cap_{node_cap} {}
+
+  /**
+   * 目標の手数 L が分かっているときの有界の問い。(b) L - 2 手以内に詰むか（詰まなければ L が最短）を、小さい手数から
+   * 順に聞く（深さ優先の oracle は、小さい手数の表があると大きい手数の問いがずっと安い。L - 2 だけを直に聞くと、
+   * 17 手の行で 3 倍の局面数になった）。どれかで詰めばその手数が最短。どれも詰まなければ (a) L 手以内に詰むかを聞き、
+   * (c) L 手の主線を組む。L より上の手数は聞かない（目標が無いときは F2 の手数から上限を決める）。
+   * 予算切れは within / below が kUnknown（(c) の予算切れは canonical が false）で分かる。
+   */
+  Result SolveTarget(Node& n, int target) {
+    Result out;
+    const int parity = n.IsOrNode() ? 1 : 0;
+    if (target < parity || (target - parity) % 2 != 0) {
+      out.status = Tri::kNo;  // 手番と手数の偶奇が合わない: その手数の詰みはない
+      out.within = Tri::kNo;
+      return out;
+    }
+    out.below = Tri::kNo;
+    int shorter = -1;
+    for (int b = parity; b <= target - 2; b += 2) {
+      const Tri r = oracle_.Mate(n, b);
+      if (r == Tri::kYes) {
+        out.below = Tri::kYes;
+        shorter = b;
+        break;
+      }
+      if (r == Tri::kUnknown) {
+        out.below = Tri::kUnknown;
+        break;
+      }
+    }
+    if (out.below == Tri::kYes) {
+      // 目標より短い詰み（最短は shorter）: その手数で主線を組む
+      auto r = Solve(n, shorter, true);
+      r.within = Tri::kYes;
+      r.below = Tri::kYes;
+      return r;
+    }
+    out.within = oracle_.Mate(n, target);
+    if (out.within != Tri::kYes) {
+      out.status = out.within;
+      return out;
+    }
+    if (out.below == Tri::kUnknown) {
+      out.status = Tri::kYes;
+      out.len = target;
+      out.minimal = false;  // 手数が決まらない: 手順は作らない
+      return out;
+    }
+    auto r = Solve(n, target, true);
+    r.within = out.within;
+    r.below = out.below;
+    return r;
+  }
 
   /// n（根）が upper 手以内に詰むなら、その手数と主線。len_known なら upper が最短の手数と分かっている（確かめるだけ）
   Result Solve(Node& n, int upper, bool len_known = false) {
@@ -597,6 +759,12 @@ class MainLine {
   std::vector<std::pair<std::string, Move>> Correct(Node& n, int d) {
     std::vector<std::pair<std::string, Move>> out;
     for (const auto& [usi, m] : SortedMoves(n)) {
+      n.DoMove(m);
+      const bool nomate = oracle_.KnownNomate(n);
+      n.UndoMove();
+      if (nomate) {
+        continue;  // 手数によらず詰まない王手: 正しい手ではない
+      }
       if (ChildYes(n, m, d - 1)) {
         out.emplace_back(usi, m);
       }

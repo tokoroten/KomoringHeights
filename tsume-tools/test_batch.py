@@ -47,6 +47,12 @@ Checks
      the owner's 15 -> 11 example), maxlen under F (11: mate although F2 needs 15; 9: notWithin), the MultiPV entry
      of the owner's first move, verdicts equal rulef=2 and lengths never longer on the questions of check 1, and
      threads=2 refused.
+ 18. rulef=1 on the three v2-gate rows with chains of pawn interpositions (each captured, then another): F2 says 17
+     plies, F1 + F2 says 11, 11 and 7 (Rust's matePly) with Rust's main lines, given pvnodes=20M (with the nomate
+     check of C(n) they need 2 K, 1.35 M and 7.4 M F1 nodes; the last one does not fit in 5 M).
+ 17. targetLen=L (rulef=1, bounded question): every Rust fixture of check 16 at its own length answers withinTarget
+     yes, belowTarget no, the same length and main line as the plain question; the owner's example at 13 finds the
+     11-ply mate (belowTarget yes), at 9 answers notWithin; targetLen without rulef=1 is refused.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -545,6 +551,46 @@ def main():
     ok = not probs16
     print(f'16. rulef=1: {len(f1cases)} Rust fixtures, maxlen, multipv, {len(qs16)} verdict checks, problems '
           f'{probs16[:4]}', 'ok' if ok else 'FAIL')
+    fails += not ok
+
+    # 17. targetLen: the bounded question (a) mate within L, (b) no mate within L - 2, (c) the main line within L
+    probs17 = []
+    r17 = run_batch(binary, [json.dumps({'id': i, 'sfen': sf, 'targetLen': len(pv)}) for i, sf, pv in f1cases] +
+                    [json.dumps({'id': 'T13', 'sfen': owner, 'targetLen': 13}),
+                     json.dumps({'id': 'T9', 'sfen': owner, 'targetLen': 9})], hash_mb, 'post=MinLength rulef=1')
+    for (i, _, pv), r_ in zip(f1cases, r17):
+        if r_['verdict'] != 'mate' or r_.get('pv') != pv or r_.get('mateLen') != len(pv) or                 r_.get('withinTarget') != 'yes' or r_.get('belowTarget') != 'no' or not r_.get('mateLenMinimal') or                 not r_.get('pvCanonical'):
+            probs17.append((i, r_['verdict'], r_.get('withinTarget'), r_.get('belowTarget'), r_.get('pv')))
+    t13, t9 = r17[len(f1cases):]
+    if t13['verdict'] != 'mate' or t13.get('mateLen') != 11 or t13.get('belowTarget') != 'yes' or             t13.get('pv') != owner_pv:
+        probs17.append(('T13', t13['verdict'], t13.get('mateLen'), t13.get('belowTarget')))
+    if t9['verdict'] != 'notWithin' or t9.get('withinTarget') != 'no':
+        probs17.append(('T9', t9['verdict'], t9.get('withinTarget')))
+    e17 = run_batch(binary, [json.dumps({'id': 'e', 'sfen': owner, 'targetLen': 11})], hash_mb, 'rulef=2')[0]
+    if e17['verdict'] != 'error':
+        probs17.append(('rulef=2', e17['verdict']))
+    ok = not probs17
+    print(f'17. targetLen: {len(f1cases)} fixtures at their length, 13 and 9 on the owner example, problems '
+          f'{probs17[:4]}', 'ok' if ok else 'FAIL')
+    fails += not ok
+
+    # 18. chains of pawn interpositions (v2 gate rows): every drop of the chain is useless under F1
+    probs18 = []
+    chains = [
+        ('t3-0067990e37ee7ead', '9/9/9/9/9/6B2/8R/5+S2S/8k b rb4g2s4n4l18p 1',
+         ['1h2g', '1i2h', '1g1h', '2h3i', '1h3h', '3i2i', '2g1h', '2i1i', '3h3i', '1i2h', '3i2i']),
+        ('t3-005601ad005a7258', '9/9/8R/9/9/9/6p2/R6+l1/5G1k1 b S2b3g3s4n3l17p 1',
+         ['9h2h', '2i2h', 'L*2i', '2h2i', 'S*1h', '2i2h', '1c1g+', '2h1i', '1h2g', '1i2i', '1g1h']),
+        ('t3-ff57be71b5a8c3b0', 'B8/9/9/9/4+R2+S1/7l1/8G/7k1/7+s1 b rb3g2s4n3l18p 1',
+         ['5e3e', '2h1g', '3e2f', '1g1h', 'L*1i', '2i1i', '2f2h']),
+    ]
+    r18 = run_batch(binary, [json.dumps({'id': i, 'sfen': sf}) for i, sf, _ in chains], hash_mb,
+                    'post=MinLength rulef=1 pv=canonical nodes=5000000 pvnodes=20000000')
+    for (i, _, pv), r_ in zip(chains, r18):
+        if r_['verdict'] != 'mate' or r_.get('pv') != pv or not r_.get('mateLenMinimal') or not r_.get('pvCanonical'):
+            probs18.append((i, r_['verdict'], r_.get('mateLen'), r_.get('pvNodes')))
+    ok = not probs18
+    print(f'18. chained pawn interpositions: {len(chains)} rows, problems {probs18[:4]}', 'ok' if ok else 'FAIL')
     fails += not ok
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)

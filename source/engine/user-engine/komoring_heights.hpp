@@ -19,6 +19,9 @@
 #include "usi_info.hpp"
 
 namespace komori {
+/// TSUME fork: rulef=1 の oracle の表の上限を USI_Hash[MB] から決める
+rule_f1::Oracle::Caps RuleF1Caps(std::uint64_t hash_mb);
+
 /// TSUME fork: 探索が深さ kDepthMax で打ち切ったか（打ち切りは千日手と同じ不詰の扱いになる）。探索の前に false に戻す
 inline std::atomic<bool> g_depth_cutoff{false};
 
@@ -94,7 +97,8 @@ class KomoringHeights {
                               std::uint64_t extra_nodes,
                               std::uint64_t& nodes_out,
                               bool f1 = true,
-                              bool len_known = false);
+                              bool len_known = false,
+                              bool target = false);
 
   /**
    * @brief TSUME fork: Search() の答えの証明書（不詰なら nm2、詰みなら m1）を作る。

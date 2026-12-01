@@ -43,6 +43,8 @@ std::uint64_t g_canon_nodes = 0;
 /// TSUME fork: 規約 F（F1 + F2、rulef=1）。KomoringHeights の F2 の探索のあとに rule_f1.hpp で手数と主線を決める
 bool g_f1_mode = false;
 std::uint64_t g_f1_budget = 0;
+/// rulef=1 の有界の問い（問いの targetLen）。-1 なら使わない
+int g_f1_target = -1;
 bool g_f1_tried = false;
 komori::rule_f1::Result g_f1_result;
 /// F1 の手数と主線に使ったノード数（oracle の局面 + KomoringHeights の有界探索）と、そのうち KomoringHeights の分
@@ -205,9 +207,14 @@ void Thread::search() {
         // F2 では maxlen 手以内に詰まなくても、F1 が無駄合を除くと maxlen 手以内に詰むことがある
         upper = g_option.root_max_len;
       }
+      if (g_f1_target >= 0) {
+        // 有界の問い: F2 の探索の答えによらず、目標の手数 L で (a) L 手以内の詰み、(b) L - 2 手以内の不詰を聞く
+        upper = g_f1_target;
+      }
       if (upper >= 0) {
         const auto before = Threads.nodes_searched();
-        g_f1_result = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), upper, g_f1_budget, g_f1_nodes);
+        g_f1_result = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), upper, g_f1_budget, g_f1_nodes, true,
+                                             false, g_f1_target >= 0);
         g_f1_kh_nodes = Threads.nodes_searched() - before;
         g_f1_tried = true;
       }
@@ -460,6 +467,12 @@ std::optional<std::string> BatchSetPosition(Position& pos,
 /// TSUME fork: 問いの行の欄のうち、ufz と multipv（まとめ流しの引数を上書き）
 struct BatchExtra {
   std::int64_t maxlen{-1};
+  /// rulef=1 の有界の問い: 目標の手数（Rust の matePly）。-1 なら使わない
+  std::int64_t target_len{-1};
+  /// targetLen のときの F2 の探索: true（既定、"full"）なら普通の探索（置換表が温まり、F1 の近道と手の順が効く）、
+  /// false（"bounded"）なら L 手以内だけで KH の手数の最小化をしない。測定では bounded は KH の局面数が 1/4 になるが、
+  /// F1 の局面数が増え、合計は同じか多い（17 手の行で F1 が 1.8 倍）
+  bool target_full_search{true};
   bool list_moves{false};
   bool canonical{false};
   bool ufz_allow{false};
@@ -538,6 +551,20 @@ std::optional<std::string> BatchParse(const std::string& line,
   if (obj.count("multipv") && obj["multipv"] == "\"all\"") {
     extra.multipv = std::numeric_limits<std::uint64_t>::max();
     obj.erase("multipv");
+  }
+  if (obj.count("targetLen")) {
+    const auto v = komori::tjson::DecodeUint(obj["targetLen"]);
+    if (!v || *v >= static_cast<std::uint64_t>(komori::kDepthMax)) {
+      return std::string{"bad targetLen"};
+    }
+    extra.target_len = static_cast<std::int64_t>(*v);
+  }
+  if (obj.count("targetSearch")) {
+    const auto v = komori::tjson::DecodeString(obj["targetSearch"]);
+    if (!v || (*v != "bounded" && *v != "full")) {
+      return std::string{"bad targetSearch (bounded or full)"};
+    }
+    extra.target_full_search = *v == "full";
   }
   if (obj.count("maxlen")) {
     const auto v = komori::tjson::DecodeUint(obj["maxlen"]);
@@ -1051,6 +1078,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       g_root_or_override = -1;
       g_canon_mode = false;
       g_f1_mode = false;
+      g_f1_target = -1;
       komori::g_rule_f_memo.store(false);
     }
   } batch_state_guard;
@@ -1128,6 +1156,14 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":\"rulef=1 needs threads=1\"}" << std::endl;
       continue;
     }
+    if (extra.target_len >= 0 && (rulef != 1 || extra.multipv > 0 || cert ||
+                                  (extra.maxlen >= 0 && extra.maxlen != extra.target_len))) {
+      *out << "{\"id\":" << id
+           << ",\"verdict\":\"error\",\"error\":\"targetLen needs rulef=1, multipv=0, no certificate and no other "
+              "maxlen\"}"
+           << std::endl;
+      continue;
+    }
     g_option.rule_f2 = (rulef != 0);
     komori::g_rule_f2.store(g_option.rule_f2);
     g_canon_mode = extra.canonical && threads == 1;
@@ -1135,6 +1171,9 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     g_f1_mode = rulef == 1;
     g_f1_budget = g_canon_budget;
     komori::g_rule_f_memo.store(g_f1_mode);
+    // F2 の判定の覚え: USI_Hash の 1/16（1 エントリ約 48 バイト）
+    komori::g_rule_f_memo_cap.store(std::max<std::size_t>(
+        static_cast<std::size_t>((std::max<std::uint64_t>(hash_mb, 16) << 20) / 16 / 48), std::size_t{1} << 20));
     if (extra.multipv > 0) {
       if (cert) {
         *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":\"certificates need multipv=0\"}" << std::endl;
@@ -1147,6 +1186,13 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       continue;
     }
     g_option.root_max_len = static_cast<std::int32_t>(extra.maxlen);
+    // targetLen: F2 の探索は L 手以内だけ（KH の手数の最小化はしない）。F の手数と主線は L で有界に聞く
+    g_f1_target = static_cast<int>(extra.target_len);
+    const auto saved_post = g_option.post_search_level;
+    if (extra.target_len >= 0 && !extra.target_full_search) {
+      g_option.root_max_len = static_cast<std::int32_t>(extra.target_len);
+      g_option.post_search_level = komori::PostSearchLevel::kNone;
+    }
     const bool root_or = IsPosOrNode(pos);
     const std::string root_sfen = pos.sfen();
     // listMoves: 根の手（KomoringHeights の MovePicker、RuleF2 なら無駄合を除いた応手）を USI の順で
@@ -1161,6 +1207,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     }
     g_option.nodes_limit = nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes;
     g_searcher.SetOption(g_option);
+    g_option.post_search_level = saved_post;
     const auto tc0 = std::chrono::steady_clock::now();
     g_searcher.Clear();
     const auto clear_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tc0);
@@ -1203,10 +1250,15 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
         g_f1_tried && g_f1_result.status == Tri::kYes && (g_f1_result.len == 0 || !g_f1_result.pv.empty());
     if (f1_mate) {
       verdict = "mate";
+    } else if (g_f1_target >= 0) {
+      // 有界の問い: (a) が no なら L 手以内には詰まない、unknown なら予算切れ
+      verdict = g_f1_tried && g_f1_result.within == Tri::kNo ? "notWithin" : "unknown";
     } else if (g_f1_tried && state != komori::NodeState::kProven && g_f1_result.status != Tri::kNo) {
       verdict = "unknown";
     }
     g_option.root_max_len = -1;
+    const int target_len = g_f1_target;
+    g_f1_target = -1;
 
     if (cert && (rulef != 0 || threads != 1 || extra.ufz_allow) && (verdict == "mate" || verdict == "nomate")) {
       g_cert_result.kind = verdict == "mate" ? "m1" : "nm2";
@@ -1234,6 +1286,18 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     }
     if (extra.maxlen >= 0) {
       os << ",\"maxlen\":" << extra.maxlen;
+    }
+    if (target_len >= 0) {
+      // (a) withinTarget: L 手以内に詰むか。(b) belowTarget: L - 2 手以内に詰むか（no なら L が最短）。unknown は予算切れ
+      const auto tri = [](Tri t) { return t == Tri::kYes ? "yes" : t == Tri::kNo ? "no" : "unknown"; };
+      os << ",\"targetLen\":" << target_len << ",\"withinTarget\":\"" << (g_f1_tried ? tri(g_f1_result.within) : "unknown")
+         << "\"";
+      if (g_f1_tried && g_f1_result.within == Tri::kYes) {
+        os << ",\"belowTarget\":\"" << tri(g_f1_result.below) << "\"";
+      }
+      if (!f1_mate) {
+        os << ",\"pvNodes\":" << g_f1_nodes;
+      }
     }
     if (extra.list_moves) {
       os << ",\"rootMoves\":[";

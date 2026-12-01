@@ -333,16 +333,71 @@ mates within b - 1; any other defence node: every reply's child within b - 1.
   counted like KomoringHeights' nodes. When it runs out before the length is settled, the answer keeps KomoringHeights'
   F2 length and PV with `mateLenMinimal: false`, `pvCanonical: false`; when the length is settled but the graph is too
   large (200,000 nodes), the PV is a greedy walk (`pvCanonical: false`). `pvNodes` reports the F1 work.
+- **Memory**: the oracle's table (per position: least proven mate bound, greatest refuted bound), its move-list cache
+  and the F2 futility memo are bounded: 1/8, 1/16 and 1/16 of `USI_Hash`, but at least 2^22, 2^18 and 2^20 entries
+  (about 200, 40 and 50 MB); each is cleared when full, which changes cost only, never the answer. The extra memory
+  of `rulef=1` is therefore about max(`USI_Hash / 4`, 290 MB) plus about 40 MB for the main-line graph, independent
+  of `pvnodes`. Measured peak RSS at `USI_Hash=512`, one heavy row (hash-fraction caps without the floors): 691 MB
+  at 20 M and 704 MB at 80 M F1 nodes (before any bound: 1,216 MB and 2,785 MB; 10 - 13 GB at 500 M). The floors
+  exist because a table cleared too often is rebuilt again and again: the owner's example needs 3.55 M F1 nodes with
+  a 2^22-entry table and 8.0 M with 2^21. A heavy row can still cost more than without any bound
+  (t3-021535d2bc213e0f, 17 plies: 120 M F1 nodes unbounded, 176 M at `USI_Hash=256`).
 - Output under `rulef=1`: `mateLenMinimal` (the F length is proven minimal), `pvCanonical`, `pvNodes` always; MultiPV
   entries carry their F length, `lenMinimal` and `pvCanonical`. `threads` must be 1. Certificates are refused (as for
   `rulef=2`).
+
+**Bounded question `targetLen` (rulef=1)**: `"targetLen": L` in a question (L = the expected mate length, e.g.
+TSUME's `matePly`). The F1 oracle asks "mate within b?" for b = parity, ..., L - 2 in ascending order (the minimality
+certificate (b); a yes there is a shorter mate, which becomes the length), then "mate within L?" ((a)), and builds the
+designated main line at L ((c)); bounds above L are never asked. The answer adds `targetLen`, `withinTarget`
+(yes / no / unknown) and, when (a) is yes, `belowTarget` (no = L is minimal, yes = shorter mate found, unknown =
+budget). Verdict `mate` (with `mateLenMinimal` and `pvCanonical` as usual), `notWithin` when (a) is no, `unknown` when
+(a) ran out of `pvnodes`. `"targetSearch": "full"` (default) runs KomoringHeights' F2 search as usual first (it fills
+the table the oracle's shortcuts and move ordering read); `"bounded"` limits the F2 search to L plies without its
+length minimisation. targetLen needs rulef=1, no multipv, no certificate and no other maxlen. test_batch check 17.
+
+Measured (Windows, 1 thread, `USI_Hash=256`, nodes 5 M, pvnodes 100 M; the 2,192 rows of the F1 test set with
+matePly <= 11): lengths equal to Rust 2,192 / 2,192 in every mode, answers identical to the plain question.
+KomoringHeights nodes / F1 nodes: plain 46.4 M / 206.4 M, `targetSearch=full` 46.4 M / 206.1 M, `bounded`
+12.2 M / 241.3 M. The 17-ply row t3-021535d2bc213e0f (pvnodes 500 M): plain 1.8 M / 175.6 M, full the same,
+bounded 1.9 M / 316.8 M (direct "within L - 2" without the ascending bounds: 375.6 M). The F1 oracle, not
+KomoringHeights' unbounded search, is the cost: its refutation of every bound below L is the same work in every mode.
+
+**Pure-mate dominance (as Rust, owner idea 4')**: a mate the oracle proved without removing any drop (no F1 credit,
+no F2 futility; a *pure* mate) is also recorded per board and side to move with the attacker's hand; a position with
+the same board and an equal or larger attacker hand is then answered "mate within b" from that record. At most 32 hands
+per board and (2^17)·7/8 boards (cleared when full), as in Rust. Unit test `RuleF1Test.PureMateDominance`.
+
+**Chains of interpositions (v2 gate, 2026-12-01)**: three rows of 11 plies or fewer failed the v2 gate at the default
+F1 budget (`pvnodes` = `nodes` = 5 M): t3-0067990e37ee7ead, t3-005601ad005a7258, t3-ff57be71b5a8c3b0. F2 says 17
+plies; their main lines under F2 hold chains of pawn drops, each captured, then another (`P*1d 1c1d+ P*1e ...`). The
+F1 code removes every drop of these chains and gives Rust's lengths (11, 11, 7) and main lines, but needs 6.3 M -
+9.0 M F1 nodes, so 5 M left the length unconfirmed. Not a rule bug, a cost: with `targetLen` the refutations of
+every bound below L cost 0.1 M oracle questions or less, while proving the mate within L (t3-ff57...: 2.1 M oracle
+questions; each drop of the chain is useless only after its capture E_r is shown mate within q, recursively along the
+chain) or building the main line (t3-0056...: 1.9 M) is the bulk. test_batch check 18 asks these three rows at
+`pvnodes=20000000`.
+
+**Shortcut for "no mate at all" (f1m)**: rule F never changes whether a position mates (it changes lengths only), so a
+position KomoringHeights disproves under F2 without a length bound (repetition-based disproofs are not used) is "not
+mate within b" for every b. Two uses: the oracle's shortcut answers no for free when the table's disproven length is
+already the maximum; and when the main line collects the correct checks C(n), each check's child is first asked to
+KomoringHeights (`ProveWithin` at the maximum length, 2,000 nodes); a disproof marks the child refuted at every bound
+and skips the check. Calling KomoringHeights from inside every attack node of the oracle (f1k) cost more than it
+saved (the owner example went from 3.5 M to 7.5 M), so it is only done for C(n). pvNodes on the three rows
+(20 M budget): t3-0067990e37ee7ead 6.3 M -> 2,239 (the wrong root check 1h2i, a nomate, had taken 1.75 M oracle
+questions to refute within 10; KomoringHeights disproves it in 437 nodes); t3-005601ad005a7258 9.0 M -> 1.35 M
+(1c2c refuted within 8); t3-ff57be71b5a8c3b0 stays at 7.4 M. Its cost is proving the mate within 7 (2.1 M oracle
+questions): each drop on the bishop line is useless only after its capture is proved mate within 6, and those states
+differ by the attacker's hand (about 10 k positions). The table is already keyed by the full position, so it is not a
+missing memo; Rust answers the same questions with a df-pn prober.
 
 Differences from Rust and from rules.md, as far as known:
 
 - Rust's df-pn prober (`cdfpn.rs`) answers the bounded questions; here a depth-first oracle with KomoringHeights'
   shortcuts does. Verdicts are the same (both are the credit oracle's); only cost and which budget-limited answers
   are unknown differ.
-- Rust's pure-mate dominance table is not ported (cost only).
+- Rust's pure-mate dominance table is ported (f1j). Rust's oracle table drops the cheaper half when full; this one is cleared (cost only).
 - KomoringHeights' F2 drops a futile drop by `rule_f::IsFutileDrop` (recapture from generated legal moves); the same
   definition as Rust's `Futility`. No other difference from rules.md rule F is known; the parity below found none.
 
@@ -350,6 +405,25 @@ Example: `pBk6/5G3/S3L4/1+p7/2G6/2L6/9/9/9 b P2rb2g3s4n2l15p 1`: `rulef=2` 15 pl
 `7e8d 7a8a 9c8b+ 8a8b 7f7c+ 8b7a P*7b 7a8a P*8b 8a9b 7c8c` (TSUME's main line), about 3.5 M nodes.
 
 ### Parity against TSUME's Rust solver (`tsume-tools/parity_rust.py`, 2026-12-01)
+
+**With `rulef=1` (commit 8b035afc; `parity_rust.py --rulef 1`)**:
+
+- Main line from the position (rulef=1, post=MinLength, pv=canonical, 20 M nodes): fixtures 392 rows: length =
+  matePly **392 / 392**, main line = record **392 / 392** (one length was left uncertified by the budget, its PV still
+  equal). bench200: length 200 / 200, main line 196 / 200; the 4 others ran out of the F1 budget (pvCanonical false)
+  and give the record's main line with `pvnodes=400000000` (30 M - 340 M nodes).
+- pv=canonical under rulef=2 (designated main line, no F1): of the equal lengths, main line = record on 348 / 356
+  (fixtures) and 173 / 175 (bench200); the 10 others differ by F1 (a drop of L(m) that rule F1 flags useless, e.g.
+  `G*8c`), which rulef=2 cannot see.
+- Uchifuzume (rulef=1, 2 M nodes a check): 打開 identical on 392 / 392; 回避 moves that KomoringHeights resolved are
+  identical with their lengths, 375 / 375; no KomoringHeights-only difference (47 under rulef=2). 20 Rust-only 回避 are
+  moves KomoringHeights left unresolved at the budget (real-rule mates of 13 - 23 plies not certified).
+- Rule B: verdicts come from the F2 search and do not depend on `rulef=1`; `rulef=0` answers are byte-identical to
+  the previous build, so the rule-B parity above stands.
+- TSUME's independent F1 test set (3,622 rows, `reports/work/kh-fork-1130/f1-testset`, 100 M F1 budget): verdict
+  contradictions 0, lengths shorter than Rust 0, longer 0; 33 rows (19 - 29 plies) left uncertified by the budget;
+  every certified length equals Rust's matePly.
+
 
 Windows build of this branch, 256 MB, 1 thread, 4 processes. Rust records: bench200 `out-r6-main` (solver
 S-814e010, deep rule B) and the 394 uchifuzume fixtures re-run with the khj solver a94b0e0 (`solve --emit-uchifuzume`,

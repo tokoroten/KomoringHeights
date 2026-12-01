@@ -152,4 +152,52 @@ TEST_F(RuleF1Test, UsiKeyMatchesStringOrder) {
     EXPECT_EQ(USI::move(moves[i]), strings[i].first);
   }
 }
+// 有界の問い（targetLen）: 目標の手数で (a) 詰む、(b) 2 手短くは詰まない。短い目標なら no、長い目標なら短い詰みを見つける
+TEST_F(RuleF1Test, TargetLength) {
+  const std::string sfen = "4+B1k2/2+R6/9/9/3R5/9/9/9/9 b b4g4s4n4l18p 1";  // EXAMPLE_1: 5 手
+  const auto solve = [&](int target) {
+    TestNode n{sfen, true};
+    komori::rule_f1::Oracle oracle{0};
+    komori::rule_f1::MainLine builder{oracle, 100000};
+    return builder.SolveTarget(*n, target);
+  };
+  const auto r5 = solve(5);
+  EXPECT_EQ(r5.within, Tri::kYes);
+  EXPECT_EQ(r5.below, Tri::kNo);
+  EXPECT_EQ(r5.len, 5);
+  EXPECT_TRUE(r5.minimal);
+  EXPECT_TRUE(r5.canonical);
+  EXPECT_EQ(Usi(r5.pv), (std::vector<std::string>{"6e3e", "3a2a", "3e2e", "2a1a", "2e2b+"}));
+
+  const auto r3 = solve(3);
+  EXPECT_EQ(r3.within, Tri::kNo);
+  EXPECT_EQ(r3.status, Tri::kNo);
+
+  const auto r9 = solve(9);  // 目標より短い詰み: 手数を探して 5 手
+  EXPECT_EQ(r9.within, Tri::kYes);
+  EXPECT_EQ(r9.below, Tri::kYes);
+  EXPECT_EQ(r9.len, 5);
+  EXPECT_TRUE(r9.minimal);
+  EXPECT_EQ(Usi(r9.pv), Usi(r5.pv));
+
+  EXPECT_EQ(solve(4).status, Tri::kNo);  // 攻方の手番で偶数手: その手数の詰みはない
+
+  TestNode n{sfen, true};
+  komori::rule_f1::Oracle tiny{1};
+  komori::rule_f1::MainLine builder{tiny, 100000};
+  const auto ru = builder.SolveTarget(*n, 5);
+  EXPECT_EQ(ru.within, Tri::kUnknown);  // (a) の予算切れ
+}
+// 純粋な詰みの優越（Rust の pure-mate dominance）: 同じ盤面と手番で、攻方の持ち駒が多い局面は、表から詰みと答える
+TEST_F(RuleF1Test, PureMateDominance) {
+  komori::rule_f1::Oracle oracle{0};
+  TestNode a{"4k4/9/4P4/9/9/9/9/9/9 b G2r2b3g4s4n4l17p 1", true};
+  ASSERT_EQ(oracle.Mate(*a, 1), Tri::kYes);  // G*5b
+  const auto nodes = oracle.Nodes();
+  TestNode b{"4k4/9/4P4/9/9/9/9/9/9 b GP2r2b3g4s4n4l16p 1", true};
+  EXPECT_EQ(oracle.Mate(*b, 1), Tri::kYes);
+  EXPECT_EQ(oracle.Nodes(), nodes);  // 探索せずに答えた
+  TestNode c{"4k4/9/4P4/9/9/9/9/9/9 b P2r2b4g4s4n4l16p 1", true};  // 金が無い: 優越しない
+  EXPECT_EQ(oracle.Mate(*c, 1), Tri::kNo);
+}
 }  // namespace
