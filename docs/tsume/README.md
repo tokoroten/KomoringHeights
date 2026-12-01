@@ -554,3 +554,32 @@ One round (gpt-5.6-sol, medium; TSUME `reports/work/kh-fork-1130/codex-review-12
 Tests added: test_batch check 28 (keepTable within one rule: maxlen 3, 9, 1, none, 5, 11, 3 in one process, and post
 MinLength / None alternating; verdicts and certified lengths equal the cleared table's) and the unit test
 `WidenedSecondPhi.Boundaries` (the 1+eps arithmetic at 0, small values, kInfinitePnDn - 1, kInfinitePnDn and above).
+
+## Linux build for rented boxes (vast) and Windows / Linux parity (2026-12-02)
+
+vast CPUs vary, so the Linux build for production uses a conservative ISA level, x86-64-v2 class (`TARGET_CPU=SSE42`:
+`-DUSE_SSE42 -msse4.2 -march=corei7`, SSE4.2 + POPCNT, no AVX2 / BMI2), g++ 11.4 of Ubuntu 22.04, no PGO. Build it in a
+clean Ubuntu 22.04 container (the image is `ubuntu:22.04` plus `apt-get install -y --no-install-recommends g++ make`,
+tagged `kh-build:jammy` here):
+
+```
+cd source
+make -j4 normal COMPILER=g++ TARGET_CPU=SSE42 YANEURAOU_EDITION=USER_ENGINE      OBJDIR=../build/linux-sse42/obj TARGET=../build/linux-sse42/kh-tsume
+```
+
+(`tsume-tools/build.sh linux <name>` with `EXTRA="TARGET_CPU=SSE42"` runs the same command in that container.) The binary
+links libstdc++, libm, libc and libgcc_s dynamically, so run it on Ubuntu 22.04 or newer, or build on the box.
+
+Parity, checked at 159a7338 (TSUME `reports/work/kh-fork-1130/linux-parity`): the 6,519 KH questions of one cycle-set
+run (148 rows, one-process driver with keepTable), replayed process by process in their original order, give
+byte-identical answers (apart from `ms` / `clearMs`: verdicts, PVs, lengths, `nodes`, `pvNodes`, MultiPV lists) on
+
+| build | ISA | answers identical to Windows | nodes | pvNodes |
+| --- | --- | --- | --- | --- |
+| Windows, llvm-mingw clang++ (`win`, the reference) | AVX2 + BMI2 (`-march=corei7-avx -mavx2`) | - | 990,713,939 | 135,074,318 |
+| Linux, g++ 11.4, `TARGET_CPU=SSE42` | x86-64-v2 class | 6,519 / 6,519 | 990,713,939 | 135,074,318 |
+| Linux, g++ 11.4, `TARGET_CPU=AVX2` | x86-64-v3 class | 6,519 / 6,519 | 990,713,939 | 135,074,318 |
+
+The Windows replay also equals the driver's own run (per row, the same verdicts and node counts). The ISA level does
+not change node counts. The Mac build (Apple clang, arm64 NEON) gave the same verdicts and node counts as Windows on
+the 36 ruleB children at 200 M (TSUME `reports/work/kh-fork-1130/ruleb-unknown`).
