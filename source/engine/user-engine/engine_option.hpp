@@ -165,10 +165,6 @@ struct EngineOption {
   bool silent{false};
   /// TSUME fork: NodesLimit を 1 ノード単位で確かめる（時間による打ち切りもしない）。1 スレッドで決定的になる。
   bool exact_nodes_limit{false};
-  /// TSUME fork: 規約 F2（古典的な無駄合）を応手から外す
-  bool rule_f2{false};
-  /// TSUME fork: 打ち歩詰めを合法とする（緩めた規則）。`g_pawn_drop_mate_legal`（position.h）に写す
-  bool pawn_drop_mate_legal{false};
   /// TSUME fork: 根からの詰み手数の上限（負なら上限なし）。根から len 手以内の詰みだけを探す（tsume-batch の maxlen）
   std::int32_t root_max_len{-1};
 
@@ -188,8 +184,6 @@ struct EngineOption {
 
     o["RootIsAndNodeIfChecked"] << USI::Option(true);
     o["ExactNodesLimit"] << USI::Option(false);
-    o["RuleF2"] << USI::Option(false);
-    o["PawnDropMateLegal"] << USI::Option(false);
 
 #if defined(USE_DEEP_DFPN)
     o["DeepDfpnPerMile"] << USI::Option(5, 0, 10000);
@@ -219,8 +213,6 @@ struct EngineOption {
     pv_interval = detail::MakeInfIfNotPositive(detail::ReadOption(o, "PvInterval"));
     root_is_and_node_if_checked = (detail::ReadOption(o, "RootIsAndNodeIfChecked") != 0);
     exact_nodes_limit = (detail::ReadOption(o, "ExactNodesLimit") != 0);
-    rule_f2 = (detail::ReadOption(o, "RuleF2") != 0);
-    pawn_drop_mate_legal = (detail::ReadOption(o, "PawnDropMateLegal") != 0);
 
 #if defined(USE_DEEP_DFPN)
     if (auto val = detail::ReadOption(o, "DeepDfpnPerMile"); val > 0) {

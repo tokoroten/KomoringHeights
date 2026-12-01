@@ -7,7 +7,7 @@
 #include "../rule_f.hpp"
 #include "test_lib.hpp"
 
-// TSUME fork: 規約 F2（RuleF2）の無駄合の判定
+// TSUME fork: 規約 F2（g_rule_f2）の無駄合の判定
 namespace {
 class RuleFTest : public ::testing::Test {
  protected:
@@ -24,7 +24,7 @@ class RuleFTest : public ::testing::Test {
     return komori::rule_f::IsFutileMated(n.Pos(), 0);
   }
 
-  /// RuleF2 で無駄合を除いたあとに残る手
+  /// 規約 F2 で無駄合を除いたあとに残る手
   static std::vector<Move> KeptMoves(const std::string& sfen) {
     komori::g_rule_f2 = true;
     TestNode n{sfen, false};

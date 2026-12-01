@@ -8,7 +8,6 @@
 #include <vector>
 
 #include "rule_f1.hpp"
-#include "certificate.hpp"
 #include "engine_option.hpp"
 #include "expansion_stack.hpp"
 #include "pv_list.hpp"
@@ -94,7 +93,7 @@ class KomoringHeights {
    * @param f1 規約 F の F1 を使うか（false: pv=canonical の主線を、MovePicker の応手のまま rulef=0 / 2 で作る）
    * @param len_known upper が最短の手数と分かっている（手数を探さず、主線だけ作る）
    * @param nomate_first f1 のとき、先に根が F2 で手数によらず詰まないかを小さな予算で確かめる（F2 の探索が根を詰ませ
-   * なかった有界の問い。詰まなければ status / within / below を kNo にして返す）
+   * なかった有界の問い。詰まなければ status を kNo にして返す）
    */
   rule_f1::Result RuleF1Solve(const Position& n,
                               bool is_root_or_node,
@@ -103,25 +102,7 @@ class KomoringHeights {
                               std::uint64_t& nodes_out,
                               bool f1 = true,
                               bool len_known = false,
-                              bool target = false,
                               bool nomate_first = false);
-
-  /**
-   * @brief TSUME fork: Search() の答えの証明書（不詰なら nm2、詰みなら m1）を作る。
-   * @param n 現局面（Search() と同じ根）
-   * @param is_root_or_node `n` が OR node かどうか
-   * @param state Search() の答え
-   * @param node_budget 詰みの証明の補いの探索に使ってよいノード数（0 は上限なし）
-   * @param step_limit 組み立てで展開する攻め方の局面の上限
-   * @param oracle_budget nm2 で、置換表に印の無い局面を KomoringHeights に聞くときの 1 回あたりのノード数
-   * @pre Search() の直後に、同じスレッド（tl_thread_id == 0、1 スレッド）から呼ぶ
-   */
-  CertificateResult BuildCertificate(const Position& n,
-                                     bool is_root_or_node,
-                                     NodeState state,
-                                     std::uint64_t node_budget,
-                                     std::uint64_t step_limit,
-                                     std::uint64_t oracle_budget);
 
  private:
   /**
@@ -226,7 +207,7 @@ class KomoringHeights {
   tt::TranspositionTable tt_;         ///< 置換表
   bool min_length_certified_{false};  ///< TSUME fork: MinLengthCertified() の値
   int proven_len_{-1};                ///< TSUME fork: ProvenLen() の値
-  std::uint64_t tt_rule_tag_{0};      ///< 置換表の中身を作った規則の印（RuleF2）。変わったら表を消す
+  std::uint64_t tt_rule_tag_{0};      ///< 置換表の中身を作った規則の印（規約 F2、打ち歩詰め）。変わったら表を消す
   EngineOption option_;               ///< エンジンオプション
   bool pv_search_{false};             ///< 現在PV探索中かどうか
 

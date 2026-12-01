@@ -153,51 +153,45 @@ TEST_F(RuleF1Test, UsiKeyMatchesStringOrder) {
     EXPECT_EQ(USI::move(moves[i]), strings[i].first);
   }
 }
-// 有界の問い（targetLen）: 目標の手数で (a) 詰む、(b) 2 手短くは詰まない。短い目標なら no、長い目標なら短い詰みを見つける
-TEST_F(RuleF1Test, TargetLength) {
+// 手数の上限（maxlen の問い）: 上限以内の最短の詰みと主線。短い上限なら no、上限の偶奇が手番と合わなければ
+// それ以下で最大の偶奇の合う手数
+TEST_F(RuleF1Test, BoundLength) {
   const std::string sfen = "4+B1k2/2+R6/9/9/3R5/9/9/9/9 b b4g4s4n4l18p 1";  // EXAMPLE_1: 5 手
-  const auto solve = [&](int target) {
+  const auto solve = [&](int upper) {
     TestNode n{sfen, true};
     komori::rule_f1::Oracle oracle{0};
     komori::rule_f1::MainLine builder{oracle, 100000};
-    return builder.SolveTarget(*n, target);
+    return builder.Solve(*n, upper);
   };
   const auto r5 = solve(5);
-  EXPECT_EQ(r5.within, Tri::kYes);
-  EXPECT_EQ(r5.below, Tri::kNo);
+  EXPECT_EQ(r5.status, Tri::kYes);
   EXPECT_EQ(r5.len, 5);
   EXPECT_TRUE(r5.minimal);
   EXPECT_TRUE(r5.canonical);
   EXPECT_EQ(Usi(r5.pv), (std::vector<std::string>{"6e3e", "3a2a", "3e2e", "2a1a", "2e2b+"}));
 
-  const auto r3 = solve(3);
-  EXPECT_EQ(r3.within, Tri::kNo);
-  EXPECT_EQ(r3.status, Tri::kNo);
+  EXPECT_EQ(solve(3).status, Tri::kNo);
 
-  const auto r9 = solve(9);  // 目標より短い詰み: 手数を探して 5 手
-  EXPECT_EQ(r9.within, Tri::kYes);
-  EXPECT_EQ(r9.below, Tri::kYes);
+  const auto r9 = solve(9);  // 上限より短い詰み: 手数を探して 5 手
+  EXPECT_EQ(r9.status, Tri::kYes);
   EXPECT_EQ(r9.len, 5);
   EXPECT_TRUE(r9.minimal);
   EXPECT_EQ(Usi(r9.pv), Usi(r5.pv));
 
-  // 手番と偶奇の合わない目標は、それ以下で最大の偶奇の合う手数と同じ（6 手以内の詰みは 5 手以内の詰み。(b) は 4 手以内）
+  // 手番と偶奇の合わない上限は、それ以下で最大の偶奇の合う手数と同じ（6 手以内の詰みは 5 手以内の詰み）
   const auto r6 = solve(6);
-  EXPECT_EQ(r6.within, Tri::kYes);
-  EXPECT_EQ(r6.below, Tri::kNo);
+  EXPECT_EQ(r6.status, Tri::kYes);
   EXPECT_EQ(r6.len, 5);
   EXPECT_TRUE(r6.minimal);
   EXPECT_EQ(Usi(r6.pv), Usi(r5.pv));
-  const auto r4 = solve(4);  // 3 手以内: 詰まない
-  EXPECT_EQ(r4.within, Tri::kNo);
-  EXPECT_EQ(r4.status, Tri::kNo);
+  EXPECT_EQ(solve(4).status, Tri::kNo);  // 3 手以内: 詰まない
   {
     // 玉方の手番で、すでに詰んでいる（0 手）局面を 1 手で聞く: 0 手以内の詰み
     TestNode d{"4k4/4G4/4P4/9/9/9/9/9/9 w 2r2b3g4s4n4l17p 1", false};
     komori::rule_f1::Oracle oracle{0};
     komori::rule_f1::MainLine builder{oracle, 100000};
-    const auto r1 = builder.SolveTarget(*d, 1);
-    EXPECT_EQ(r1.within, Tri::kYes);
+    const auto r1 = builder.Solve(*d, 1);
+    EXPECT_EQ(r1.status, Tri::kYes);
     EXPECT_EQ(r1.len, 0);
     EXPECT_TRUE(r1.minimal);
   }
@@ -205,8 +199,7 @@ TEST_F(RuleF1Test, TargetLength) {
   TestNode n{sfen, true};
   komori::rule_f1::Oracle tiny{1};
   komori::rule_f1::MainLine builder{tiny, 100000};
-  const auto ru = builder.SolveTarget(*n, 5);
-  EXPECT_EQ(ru.within, Tri::kUnknown);  // (a) の予算切れ
+  EXPECT_EQ(builder.Solve(*n, 5).status, Tri::kUnknown);  // 予算切れ
 }
 // 深さの上限: oracle は Node の固定長の手の列を越えて局面を進めない（深さ kDepthMax - kDepthMargin の局面の問いは
 // kUnknown。規約 F の取る手の確かめは同じ手数のまま局面を進めるので、手数の上限だけでは深さが抑えられない）

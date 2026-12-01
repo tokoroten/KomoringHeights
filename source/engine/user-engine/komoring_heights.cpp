@@ -121,9 +121,8 @@ std::pair<Move, MateLen> LookUpMaxDisprovenAndNode(tt::TranspositionTable& tt, N
   return {best_move, best_proven_len};
 }
 /// 探索結果を変える規則の印（置換表ファイルの印と、規則が変わったときの表の消去に使う）
-/// RuleF2 が 2、打ち歩詰めを合法とする規則（PawnDropMateLegal）が 4。
-/// TSUME fork: USI のオプションではなく、いま探索が使う規則（g_rule_f2、g_pawn_drop_mate_legal）から作る。tsume-batch は
-/// 問いごとに規則を変えるので、オプションの値で印を付けると、別の規則の証明を保存したり使ったりする
+/// TSUME fork: 規約 F2（g_rule_f2、tsume-batch の rulef=1 / 2）が 2、打ち歩詰めを合法とする規則（g_pawn_drop_mate_legal、
+/// ufz=allow）が 4。tsume-batch は問いごとに規則を変えるので、いま探索が使う規則から作る
 std::uint64_t RuleTag() {
   return (g_rule_f2.load(std::memory_order_relaxed) ? 2 : 0) | (g_pawn_drop_mate_legal ? 4 : 0);
 }
@@ -147,9 +146,8 @@ void KomoringHeights::Init(const EngineOption& option, std::uint32_t num_threads
     if (ifs) {
       sync_cout << "info string load_path: " << tt_read_path << sync_endl;
       if (!tt_.Load(ifs, RuleTag())) {
-        // 印の無い古い形式か、無駄合の扱い（RuleF2）や打ち歩詰めの扱い（PawnDropMateLegal）が違う表は使わない
-        sync_cout << "info string error: ignored " << tt_read_path
-                  << " (old format or saved with another RuleF2 / PawnDropMateLegal)"
+        // 印の無い古い形式か、無駄合の扱い（rulef）や打ち歩詰めの扱い（ufz）が違う表は使わない
+        sync_cout << "info string error: ignored " << tt_read_path << " (old format or saved under other rules)"
                   << sync_endl;
       }
     }
@@ -543,7 +541,7 @@ std::vector<Move> KomoringHeights::GetMatePath(Node& n, MateLen len, bool exact,
   pv_search_ = false;
 
   if (complete != nullptr) {
-    // 玉方の手番で、応手（KomoringHeights の手生成: RuleF2 なら無駄合を除く）が無い局面で終われば詰み
+    // 玉方の手番で、応手（KomoringHeights の手生成: 規約 F2 なら無駄合を除く）が無い局面で終われば詰み
     *complete = !n.IsOrNode() && n.Pos().in_check() && MovePicker{n}.size() == 0;
   }
   RollBack(n, best_moves);
@@ -566,7 +564,7 @@ constexpr std::uint64_t kF1ShortcutNodes = 1000;
 /// 主線の正しい手 C(n) を集めるとき、王手のあとの局面が F2 で「そもそも詰まない」かを KomoringHeights で確かめる
 /// 1 回のノード数の上限
 constexpr std::uint64_t kF1NomateNodes = 2000;
-/// 有界の問い（maxlen / targetLen）で F2 の探索が根を詰ませなかったとき、F1 の前に根が F2 で手数によらず詰まないかを
+/// 有界の問い（maxlen）で F2 の探索が根を詰ませなかったとき、F1 の前に根が F2 で手数によらず詰まないかを
 /// 確かめるノード数の上限。F2 の有界の不詰（L 手以内に詰まない）は F1 には使えない（F1 は無駄合を除くので手数が
 /// 短くなりうる）が、手数によらない不詰は使える（規約 F は詰むかどうかを変えない）。これが無いと F1 は L 手までの
 /// 木を全部読んで退けるしかなく、L = 40 の不詰の王手 1 つで 2,000 万ノードを使い切って unknown になっていた
@@ -599,7 +597,6 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
                                              std::uint64_t& nodes_out,
                                              bool f1,
                                              bool len_known,
-                                             bool target,
                                              bool nomate_first) {
   auto& nn = const_cast<Position&>(root);
   Node n{nn, is_root_or_node};
@@ -624,8 +621,6 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
       nodes_out = Threads.nodes_searched() - start;
       rule_f1::Result out;
       out.status = rule_f1::Tri::kNo;
-      out.within = rule_f1::Tri::kNo;
-      out.below = rule_f1::Tri::kNo;
       return out;
     }
   }
@@ -698,11 +693,9 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
         return r.IsFinal() && r.Dn() == 0 && r.GetNodeState() == NodeState::kDisproven;
       }};
   rule_f1::MainLine builder{oracle, kF1GraphCap};
-  // target: upper は目標の手数（有界の問い。手数を下から探さない）
-  auto result = target ? builder.SolveTarget(n, upper) : builder.Solve(n, upper, len_known);
+  auto result = builder.Solve(n, upper, len_known);
   pv_search_ = false;
   nodes_out = Threads.nodes_searched() - start;
-  result.oracle_nodes = oracle.Nodes();
   return result;
 }
 

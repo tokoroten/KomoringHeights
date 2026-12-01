@@ -1,6 +1,6 @@
 # KomoringHeights fork for TSUME（rule-B re-judge）
 
-This directory documents the `tsume/cert` branch of the fork of KomoringHeights 1.1.0 (GPLv3, upstream
+This directory documents the fork (branch `tsume/ufz-multipv`; it began as `tsume/cert`) of KomoringHeights 1.1.0 (GPLv3, upstream
 `komori-n/KomoringHeights` f1627f48). Everything here and in `tsume-tools/` is GPLv3 like the rest of the fork.
 TSUME uses the engine only as a separate process (JSONL over stdin/stdout or files); no code is shared.
 
@@ -37,31 +37,37 @@ The docker image was made with `docker run` + `apt-get install -y --no-install-r
     equals the official 1.1.0 binary run (fresh process per question) on all 3,575: verdict, node count and PV
     (5 budget-outs compared by verdict only, since 1.1.0 stops at an approximate count).
   - The Windows build reproduces 1.1.0 on the 95-position sample and the 30 regression positions.
-  - Windows and Linux batch outputs (including certificates) are byte-identical apart from wall times.
+  - Windows and Linux batch outputs are byte-identical apart from wall times.
 
 ## Batch mode (`tsume-batch`)
 
 ```
-kh-tsume "tsume-batch hash=1024 nodes=20000000 cert=1 in=questions.jsonl out=answers.jsonl" , quit
+kh-tsume "tsume-batch hash=256 nodes=20000000 post=MinLength rulef=1 pv=canonical in=questions.jsonl out=answers.jsonl" , quit
 ```
 
-Arguments: `hash` (MB), `nodes` (default budget, 0 = unlimited), `post` (PostSearchLevel, default `None`), `in`/`out`
-(default stdin/stdout; with stdout, non-JSON diagnostic lines may appear, so prefer `out=`), `cert` (0/1),
-`certnodes` (extra node budget for building a certificate, default 10 M), `certsteps` (builder steps, default 1 M),
-`certoracle` (nodes per oracle query of the nm2 builder, default 200 k). Input ends at EOF or a line `end`.
+Arguments (2026-12-02; an unknown argument stops the batch with "bad tsume-batch argument"):
+
+| Argument | Meaning | Caller in normal use |
+| --- | --- | --- |
+| `hash` | MB of the table | TSUME driver, Rust oracle |
+| `nodes` | default budget of a question (0 = unlimited); the search, its shortening and the rule-F / canonical reconstruction each get it | TSUME driver, Rust oracle |
+| `post` | PostSearchLevel (`None` default, `UpperBound`, `MinLength`; `Full` = MinLength) | TSUME driver |
+| `rulef` | 0 (default), 2 (rule F2), 1 (rule F classical, F1 + F2) | Rust oracle (the driver per question) |
+| `threads` | search threads of a question (default 1; rulef=1 needs 1) | Rust oracle (`--rule-b-oracle-threads`) |
+| `ufz`, `multipv`, `maxlen`, `pv` | defaults of the question fields of the same name | (per question) |
+| `in`, `out` | files instead of stdin / stdout (with stdout, non-JSON diagnostic lines may appear) | dev tools (`tsume-tools/*.sh`, `parity_rust.py`) |
+
+Input ends at EOF or a line `end`.
 
 Each question runs with 1 thread, the exact node limit and a **cleared transposition table**, so its answer does not
 depend on the questions before it (checked: the same batch reversed gives the same answers).
 
-Question (one JSON object per line): `id` (any JSON value, echoed; `qid` also accepted), and either `sfen` plus
-optional `moves` (array of USI moves) or `position` (`"<sfen> moves ..."`, `"sfen ..."` or `"startpos ..."`);
-optional `nodes` and `cert`.
+Question (one JSON object per line): `id` (any JSON value, echoed), `sfen` plus optional `moves` (array of USI moves);
+optional `nodes`, `rulef`, `ufz`, `multipv`, `maxlen`, `pv`, `listMoves`.
 
-Answer: `id`, `verdict` (`mate` / `nomate` / `unknown` / `error`), `state` (root `proven` / `disproven` /
-`repetition` / `unknown`), `nodes` (search nodes, without the certificate builder's), `rootOr`, `rootSfen` (the
-position after `moves`), `mateLen` and `pv` (mate only), `ms` (wall time; not deterministic), `error`, and with
-`cert`: `cert` = `{kind, built, certificate | reason, method, positions, choices, bytes, steps, searchNodes, maxDepth,
-ms}`.
+Answer: `id`, `verdict` (`mate` / `nomate` / `notWithin` / `unknown` / `error`), `state` (root `proven` / `disproven` /
+`repetition` / `unknown`), `nodes` (search nodes), `rootOr`, `rootSfen` (the position after `moves`), `mateLen` and
+`pv` (mate only), `ms` (wall time; not deterministic), `error`; the sections below add their fields.
 
 How the root is read is unchanged from 1.1.0 (`RootIsAndNodeIfChecked`): the side not to move is the attacker if the
 side to move is in check (TSUME's questions: the position after a check, defender to move), else the side to move.
@@ -71,69 +77,20 @@ Positions without the attacker's king are the normal case and are in the regress
 straight into a 110-element array and wrote past it; the fork generates into a `MAX_MOVES` scratch buffer, uses the
 first 110 and reports the question as an error).
 
-## Certificates
+## Certificates (removed 2026-12-02)
 
-The format is TSUME's (`tools/tsume-solver/src/cdfpn/unbounded.rs`, section "Certificates", checked by
-`verify_certificate`): `<tag>.<base64url>` of LEB128 varints of move indices; moves are the attacker's checks and the
-defender's legal replies (all promotions and non-promotions, pawn-drop mate excluded) in USI byte order; positions are
-compared whole (board, both hands, side to move). No converter is needed on the TSUME side.
-
-- `nm2` (never mate at any length): a closed set S of attack positions; from a defence root, first the index of the
-  reply entering S; then, members in breadth-first order, for each check the index of a reply back into S.
-  Perpetual check is the attacker's failure, so cycles are fine.
-- `m1` (mate): depth-first proof, the index of one check at each attack position not yet proved, every legal reply at
-  defence positions; a position on the current walk may not be met again (no cycles).
-
-How they are built (`source/engine/user-engine/certificate.cpp`, after the search, same thread, same TT):
-
-- `m1`: depth-first over the proof: at an attack position the 1-ply mate first, then the checks by the TT's proven
-  length; where the TT has no proof of any check, KomoringHeights searches that position again (the TT is kept). Then
-  the choices are written in the checker's walk order.
-- `nm2`: first a depth-first walk shaped like TSUME's `Checker` (positions admitted coinductively, rolled back when an
-  obligation fails). At a defence position: a reply into S or to a position without a check; else replies whose exact
-  position KomoringHeights disproved (TT entry with the same board and attacker hand, which fixes the whole position);
-  else dominance / repetition-table (path key) disproofs; else unmarked replies (king moves and captures of the most
-  valuable piece first, then the cheapest interpositions), each confirmed by a KomoringHeights search of that position
-  (an "oracle" query, `certoracle` nodes) before it is walked. The walk gets half of `certnodes`; if it fails, a
-  breadth-first fixpoint (each check gets one reply, positions with no viable reply turn bad and their parents choose
-  again) uses the rest. The TT and the oracle only order the attempts; the certificate is what is checked.
-- Repetition disproofs of KomoringHeights are path-dependent (kept in its repetition table, not as disproofs of a
-  position), which is why the oracle is needed: positions on check cycles have no exact TT disproof.
-
-`tsume-describe [verbose=1]` replays a certificate with this engine's move generation under the checker's rules
-(reads `{"sfen","certificate"}` lines); it accepts TSUME's own certificates (e.g. kh2's 10,550-member nm2), which
-confirms that the move order and identity rules match.
-
-## Verification results (2026-11-30)
-
-TSUME's checker was run as a separate process: `tsume/reports/work/cert-emit/target/release/cert-emit.exe verify`
-(`{sfen, certificate}` → `rustVerify`). Files under `C:/tsume-data/kh-fork-1130/`.
-
-- 30 regression positions (`tsume-tools/tests/cases.jsonl`: KomoringHeights' own repetition examples, a superior
-  repetition pump mate, mates through cycles, the paper's Fig. A·1, pawn-drop-mate cases, double king): 30/30
-  certificates built (21 m1, 9 nm2), **30/30 accepted** by `verify_certificate`.
-- 23 tampered copies (truncated or one character changed): rejected by both `verify_certificate` and
-  `tsume-describe`.
-- Six hard nomate positions (kh1, kh2 and bench200's k0190, k0200, k0280, k0287): 6/6 built and accepted. Sizes vs
-  TSUME's prover: kh1 354 B (TSUME 422 B), k0287 1.7 KB (1.1 KB), k0280 4.7 KB (3.4 KB), kh2 32 KB (15.5 KB),
-  k0200 92 KB (14 KB), k0190 103 KB (54 KB).
-- Full 3,575-question run (kh-verify-1130 inputs, Threads 1, hash 1024 MB, `cert=1`): the search part (verdict and
-  nodes, certificate nodes subtracted) equals 1.1.0 on 3,575/3,575. 3,531 certificates built, **3,531/3,531
-  accepted** (m1 161, nm2 3,370 of which 95 by the BFS fallback). Not built: 39 nm2 (certificate node budget of
-  10 M), 5 unknown (search budget). Cost: search 418 M nodes / 548 s, certificates 1,021 M extra nodes / 1,554 s
-  (3.84x wall). Sizes: m1 median 50 B (max 582 KB), nm2 median 64 B (max 186 KB); ratio to TSUME's prover median
-  1.00, p90 1.47, max 64.
+Until 2026-12-02 the batch could build a certificate of each answer (`cert=1`: `m1` for a mate, `nm2` for a never-mate,
+in TSUME's format, checked by TSUME's `verify_certificate`), with `certnodes` / `certsteps` / `certoracle` budgets and a
+`tsume-describe` replay command (`certificate.cpp`). On the 3,575 kh-verify-1130 questions 3,531 certificates were
+built and all 3,531 accepted by TSUME's checker. The owner turned certificates off for the re-judge on 2026-12-01 and
+the old Rust-oracle flow that asked for them is not reused, so the builder, its options and its tools (`cert_stats.py`,
+`to_verify.py`, `verify_summary.py`) were removed (owner 2026-12-02: keep only options a real caller switches in normal
+use). The last commit with them is 06d9d9b6.
 
 ## Open issues
 
-- Certificate size and cost: the nm2 builder needs extra KomoringHeights searches (oracle) for positions on check
-  cycles; hard cases cost several times the main search (k0200: 8.7 M extra nodes after a 0.76 M main search) and
-  certificates are up to ~6× TSUME's. Storing cycle-closed disproofs as position disproofs (as TSUME's prover does)
-  would remove most oracle calls; not done (it changes the search).
-- m1 certificates use the TT's shortest proven length per check, not a minimal proof; pump-mate's m1 is 431 KB
-  (TSUME's 110 KB).
 - More than 110 moves at a node is refused (error), not supported; no real position with more was found to test it.
-- Multi-thread search is untouched (certificates and exact limits are single-thread only).
+- Multi-thread search is untouched (exact limits are single-thread only).
 - Rule F: `rulef=1` gives TSUME's classical rule F (F1 + F2) after the F2 search (see "Rule F classical" below);
   its cost grows with the length (refuting "mate within L - 2" is a full-width bounded search).
 
@@ -143,7 +100,8 @@ TSUME's checker was run as a separate process: `tsume/reports/work/cert-emit/tar
   questions does not depend on USI_Hash (13 at 10 M nodes, 5 at 20 M for 256 MB, 1 GB and 4 GB); resident memory
   beyond the table is 16-17 MB; the per-question table clear dominated the cost for large tables. Adopted: 256 MB,
   20 M nodes. Details in TSUME's `reports/work/kh-fork-1130/STATUS.md`.
-- `clearlog=1` (default): the per-question clear resets only the entries used since the last clear (UsedIndexLog;
+- The per-question clear resets only the entries used since the last clear (UsedIndexLog, always with 1 thread; the
+  `clearlog` switch was removed 2026-12-02;
   commit "perf: clear only the entries used since the last clear"). On the 3,575 questions at 256 MB / 20 M,
   verdicts, nodes, PVs and GC counts equal the full clear; process CPU 719 s -> 522 s, weighted CPU per 10,000
   catalog rows 5,920 s -> 2,473 s.
@@ -151,8 +109,7 @@ TSUME's checker was run as a separate process: `tsume/reports/work/cert-emit/tar
 ## threads=N (2026-12-01)
 
 `tsume-batch threads=N` runs each question with N threads (shared table, KomoringHeights' own parallel search).
-With N > 1 the used-entry log is off (full clear per question), certificates are refused ("certificates need
-threads=1"), and results are not deterministic. The node limit is checked by thread 0 at every call; the other
+With N > 1 the used-entry log is off (full clear per question), and results are not deterministic. The node limit is checked by thread 0 at every call; the other
 threads stop at their next check, so a stopped search overshoots by a few nodes (at most 26 seen at 4 threads).
 On the 40 heaviest bench200 questions at 20 M nodes, 4 threads gave no verdict that contradicts 1 thread; 4 of the
 40 that 1 thread resolved were unknown with 4 threads at the same total budget (wall time 507 s -> 118 s).
@@ -175,8 +132,9 @@ afresh (review item 2). The review's fixtures are unit tests: `RuleFTest.NoPromo
 
 ### ufz=allow (pawn-drop mate legal)
 
-- `tsume-batch ufz=allow` or `"ufz": "allow"` / `true` in a question (the question wins); USI option
-  `PawnDropMateLegal` (default false) for the normal USI path. Answers carry `"ufz":"allow"` only when allowed.
+- `tsume-batch ufz=allow` or `"ufz": "allow"` / `true` in a question (the question wins). The normal USI path keeps
+  the real rule (the USI options `RuleF2` / `PawnDropMateLegal` were removed 2026-12-02; the upstream port re-adds USI
+  options on its own branch). Answers carry `"ufz":"allow"` only when allowed.
 - Implementation: a global `g_pawn_drop_mate_legal` (position.h); `Position::legal_drop()` answers true under it. That
   function is the only place YaneuraOu tests 打ち歩詰め (`legal_pawn_drop`, used by `pseudo_legal`, the check-drop
   generator `GenerateCheckDropMoves<PAWN>` and the drop generator `generate_drops`), so a pawn drop is then legal
@@ -190,20 +148,19 @@ afresh (review item 2). The review's fixtures are unit tests: `RuleFTest.NoPromo
   never assumes that a pawn drop is illegal because it would mate. Under both rules the legality of a pawn drop is a
   function of the board alone (二歩, rank, and under the real rule the 打ち歩詰め test, which reads the board), so a
   superior attacker hand / inferior defender hand keeps every proof and the hand dominance of the table stays sound.
-- The table is tagged with the rule: `RuleTag` = 2 (RuleF2) | 4 (PawnDropMateLegal); a change clears the table and a
+- The table is tagged with the rule: `RuleTag` = 2 (rule F2) | 4 (pawn-drop mate legal); a change clears the table and a
   saved table of the other rule is not loaded. tsume-batch clears the table for every question anyway.
-- Certificates need ufz=forbid (TSUME's checker forbids 打ち歩詰め): `"reason":"certificates need ufz=forbid"`.
 
 ### multipv=N (listing of the root's checks)
 
-`tsume-batch multipv=N [multipvnodes=T]` or `"multipv": N, "multipvNodes": T` in a question. The root must be an attack
+`tsume-batch multipv=N` or `"multipv": N` in a question. The root must be an attack
 node. The root's checks are KomoringHeights' own OR-node `MovePicker` (CHECKS_ALL then legality, so a board move and
 its promotion are two checks; pawn, bishop and rook non-promotions are generated), sorted by USI byte order, and
 searched in that order, each as a question of its own on the position after the check (an AND root, a cleared table,
-the question's `nodes` as its budget, capped by what is left of T; the batch's `post`, `rulef`, `ufz`). Each entry is
+the question's `nodes` as its budget; the batch's `post`, `rulef`, `ufz`). Each entry is
 therefore equal to a plain question on that child (verdict, nodes, PV, length), which test_batch check 13 verifies on
-every entry. The listing stops after N mates (`"stop":"multipv"`), when T is spent (`"stop":"budget"`), or after the
-last check (`"stop":"all"`).
+every entry. The listing stops after N mates (`"stop":"multipv"`) or after the last check
+(`"stop":"all"`). (`multipvnodes` / `"multipvNodes"`, a total budget of the listing, was removed 2026-12-02.)
 
 Answer: `verdict` (mate if a mate is listed, nomate if all checks were searched and refuted, else unknown),
 `multipv`, `rootOr`, `rootSfen`, `checks` (number of legal checks), `stop`, `nodes`, and
@@ -231,12 +188,12 @@ the initial `len` of `SearchMainLoop` (EngineOption `root_max_len`); without max
 check 15: `7pk/9/6S2/7N1/9/9/9/9/9 b BP2rb4g3s3n4l16p 1` (mate in 5) is notWithin at maxlen 4 and mate at 5; for
 every certified mate entry of length M of 9 roots, the check is a mate at maxlen M and under notWithin at M - 1.
 
-Certificates are not made with multipv (`"certificates need multipv=0"`). A root that mates in 1 lists its mates in 1
+A root that mates in 1 lists its mates in 1
 like any other mate (`mateLen` 1, `lenMinimal` true); under ufz=allow a pawn-drop mate in 1 is listed (`endsPawnDrop`).
 
 ### pv=canonical (TSUME's designated main line) and listMoves
 
-`tsume-batch pv=canonical [pvnodes=X]` or `"pv": "canonical"` in a question (default `kh`: KomoringHeights' own PV,
+`tsume-batch pv=canonical` or `"pv": "canonical"` in a question (default `kh`: KomoringHeights' own PV,
 described below). Only with `post=MinLength`, one thread, and only when the shortening finished (`mateLenMinimal`):
 the PV is TSUME's **designated main line** (`docs/rules.md` "Designated main line", Rust `exact.rs`
 `designated_main_line`), built by `rule_f1.hpp` `MainLine` from bounded questions (`KomoringHeights::ProveWithin`,
@@ -251,8 +208,8 @@ disproof is not used):
 - at every node the child whose Clean equals the node's own, ties on the main-line key: the USI without `+`, then the
   promotion before its non-promoting twin (`5c4d+` < `5c4d` < `5c4e`).
 
-The answer carries `pvCanonical` (true when built) and `pvNodes` (nodes of the build, budget `pvnodes`, default the
-question's `nodes`; they are not in `nodes`). The build reads the whole main-line region (every correct move and every
+The answer carries `pvCanonical` (true when built) and `pvNodes` (nodes of the build, budget the question's `nodes`
+(the separate `pvnodes` was merged into it on 2026-12-02); they are not in `nodes`). The build reads the whole main-line region (every correct move and every
 longest reply), so long puzzles with many variations need more than the search itself (figA1b, 19 plies: about 64 M
 nodes). If the build runs out of budget or the length was not certified, KomoringHeights' PV is kept and
 `pvCanonical` is false. MultiPV entries are built the same way (per child). Under `rulef=2` the length is F2's, so on
@@ -329,39 +286,28 @@ mates within b - 1; any other defence node: every reply's child within b - 1.
   sound because F2 mate within b implies F mate within b. Move ordering uses the table's F2 results and changes cost
   only. Under `rulef=1` the F2 futility test is memoised per position (full key, hands included; cleared per
   question).
-- **Budget**: the oracle, its shortcuts and the main-line build share `pvnodes` (default: the question's `nodes`),
-  counted like KomoringHeights' nodes. When it runs out before the length is settled, the answer keeps KomoringHeights'
+- **Budget**: the oracle, its shortcuts and the main-line build share one budget, the question's `nodes` (the search
+  gets its own `nodes` before; `pvnodes` was merged into `nodes` on 2026-12-02), counted like KomoringHeights' nodes. When it runs out before the length is settled, the answer keeps KomoringHeights'
   F2 length and PV with `mateLenMinimal: false`, `pvCanonical: false`; when the length is settled but the graph is too
   large (200,000 nodes), the PV is a greedy walk (`pvCanonical: false`). `pvNodes` reports the F1 work.
 - **Memory**: the oracle's table (per position: least proven mate bound, greatest refuted bound), its move-list cache
   and the F2 futility memo are bounded: 1/8, 1/16 and 1/16 of `USI_Hash`, but at least 2^22, 2^18 and 2^20 entries
   (about 200, 40 and 50 MB); each is cleared when full, which changes cost only, never the answer. The extra memory
   of `rulef=1` is therefore about max(`USI_Hash / 4`, 290 MB) plus about 40 MB for the main-line graph, independent
-  of `pvnodes`. Measured peak RSS at `USI_Hash=512`, one heavy row (hash-fraction caps without the floors): 691 MB
+  of the budget. Measured peak RSS at `USI_Hash=512`, one heavy row (hash-fraction caps without the floors): 691 MB
   at 20 M and 704 MB at 80 M F1 nodes (before any bound: 1,216 MB and 2,785 MB; 10 - 13 GB at 500 M). The floors
   exist because a table cleared too often is rebuilt again and again: the owner's example needs 3.55 M F1 nodes with
   a 2^22-entry table and 8.0 M with 2^21. A heavy row can still cost more than without any bound
   (t3-021535d2bc213e0f, 17 plies: 120 M F1 nodes unbounded, 176 M at `USI_Hash=256`).
 - Output under `rulef=1`: `mateLenMinimal` (the F length is proven minimal), `pvCanonical`, `pvNodes` always; MultiPV
-  entries carry their F length, `lenMinimal` and `pvCanonical`. `threads` must be 1. Certificates are refused (as for
-  `rulef=2`).
+  entries carry their F length, `lenMinimal` and `pvCanonical`. `threads` must be 1.
 
-**Bounded question `targetLen` (rulef=1)**: `"targetLen": L` in a question (L = the expected mate length, e.g.
-TSUME's `matePly`). The F1 oracle asks "mate within b?" for b = parity, ..., L - 2 in ascending order (the minimality
-certificate (b); a yes there is a shorter mate, which becomes the length), then "mate within L?" ((a)), and builds the
-designated main line at L ((c)); bounds above L are never asked. The answer adds `targetLen`, `withinTarget`
-(yes / no / unknown) and, when (a) is yes, `belowTarget` (no = L is minimal, yes = shorter mate found, unknown =
-budget). Verdict `mate` (with `mateLenMinimal` and `pvCanonical` as usual), `notWithin` when (a) is no, `unknown` when
-(a) ran out of `pvnodes`. `"targetSearch": "full"` (default) runs KomoringHeights' F2 search as usual first (it fills
-the table the oracle's shortcuts and move ordering read); `"bounded"` limits the F2 search to L plies without its
-length minimisation. targetLen needs rulef=1, no multipv, no certificate and no other maxlen. test_batch check 17.
-
-Measured (Windows, 1 thread, `USI_Hash=256`, nodes 5 M, pvnodes 100 M; the 2,192 rows of the F1 test set with
-matePly <= 11): lengths equal to Rust 2,192 / 2,192 in every mode, answers identical to the plain question.
-KomoringHeights nodes / F1 nodes: plain 46.4 M / 206.4 M, `targetSearch=full` 46.4 M / 206.1 M, `bounded`
-12.2 M / 241.3 M. The 17-ply row t3-021535d2bc213e0f (pvnodes 500 M): plain 1.8 M / 175.6 M, full the same,
-bounded 1.9 M / 316.8 M (direct "within L - 2" without the ascending bounds: 375.6 M). The F1 oracle, not
-KomoringHeights' unbounded search, is the cost: its refutation of every bound below L is the same work in every mode.
+**Bounded question `targetLen` (removed 2026-12-02)**: `"targetLen": L` asked F1 for "mate within b?" from the root's
+parity up to L - 2, then "mate within L?", and built the main line at L (`withinTarget` / `belowTarget` in the answer,
+`"targetSearch"` to bound the F2 search). No driver used it, and `maxlen` asks the same under rulef=1 (F1 searches the
+lengths from below up to the bound); test_batch checks 17, 20, 21 and 26 now use `maxlen`. Measured before removal
+(the 2,192 rows of the F1 test set with matePly <= 11): lengths equal to Rust 2,192 / 2,192, answers identical to the
+plain question; the F1 oracle's refutations below L, not KomoringHeights' search, were the cost in every mode.
 
 **Pure-mate dominance (as Rust, owner idea 4')**: a mate the oracle proved without removing any drop (no F1 credit,
 no F2 futility; a *pure* mate) is also recorded per board and side to move with the attacker's hand; a position with
@@ -376,7 +322,7 @@ F1 code removes every drop of these chains and gives Rust's lengths (11, 11, 7) 
 every bound below L cost 0.1 M oracle questions or less, while proving the mate within L (t3-ff57...: 2.1 M oracle
 questions; each drop of the chain is useless only after its capture E_r is shown mate within q, recursively along the
 chain) or building the main line (t3-0056...: 1.9 M) is the bulk. test_batch check 18 asks these three rows at
-`pvnodes=20000000`.
+`nodes=20000000`.
 
 **Shortcut for "no mate at all" (f1m)**: rule F never changes whether a position mates (it changes lengths only), so a
 position KomoringHeights disproves under F2 without a length bound (repetition-based disproofs are not used) is "not
@@ -421,6 +367,9 @@ against `win-f1m` (024bdab2) before the fix; test_batch checks 19 - 24 and the u
 | 7 | `multipvNodes` was exceeded by F1 / canonical phases (owner example: 3.67 M nodes for a 20,000 total) | yes | one remaining budget for the KH search, F1 and canonical phases (at most about 200 nodes over); the canonical nodes are counted |
 | 8 | After a batch, `go mate` kept maxlen, RuleF2 / rulef=1 and the batch's TT (wrong `nomate` and wrong mate); the TT save tag used the USI option | yes: maxlen 4 / 0, multipv maxlen, ufz=allow, rulef=1 | the batch restores the options it changed (not Threads / USI_Hash), the rules and the searcher's options; the TT rule tag is taken from the rules in effect and the table is cleared at the next search when they differ (saves and loads use the same tag; `USE_TT_SAVE_AND_LOAD` is off in our builds, so that path is not exercised) |
 | 9 | A batch move prefix could drop a pawn on the last rank | yes: `P*5a` answered `nomate` | each prefix move must be in the legal move list |
+
+(2026-12-02: `targetLen`, `multipvNodes`, `pvnodes` and the certificates were removed; checks 17, 20 and 21 now ask
+`maxlen`, check 22 is gone.)
 
 ### Parity against TSUME's Rust solver (`tsume-tools/parity_rust.py`, 2026-12-01)
 
@@ -487,12 +436,12 @@ pvnodes=20M`): the 2,403-row set (11 plies or fewer) under rulef 0 / 2, f1-tests
   Prefilling near-drop proofs could reach at most about 3 % of post-capture positions in KH and none in F1.
 
 The record (scripts, answers, the removed patch) is in TSUME's `reports/work/kh-fork-1130/drop-distance/`. Kept from
-this work: test_batch check 25 (issue-15 positions under rulef 1 / 2 / 0) and `pvOracle` (positions F1's oracle read
-itself) in rulef=1 answers.
+this work: test_batch check 25 (issue-15 positions under rulef 1 / 2 / 0); `pvOracle` (positions F1's oracle read
+itself) was added to rulef=1 answers and removed again on 2026-12-02 (nobody read it).
 
 ### rulef=1 bounded questions on a position with no mate at all (branch `tsume/f1-nomate`, 2026-12-02)
 
-A maxlen / targetLen question under rulef=1 runs F1 even when the F2 search found no mate within the bound (F1
+A maxlen question under rulef=1 runs F1 even when the F2 search found no mate within the bound (F1
 removes useless interpositions, so F2's "not within L" is no bound for F1). F1's oracle then had to refute the whole
 tree up to L itself: on cycle-set row t3-0003c9e4 after `2f2e` (no mate: rulef=0 nomate in 24,336 nodes), `maxlen 40`
 used the whole 20 M F1 budget and answered `unknown`, and a `multipv=all maxlen=41` listing at the row's root left its
@@ -508,3 +457,21 @@ maxlen 11 or less) doubled their nodes on the cycle set (regionCorrect 0.51 M ->
 mate beyond L spend the whole 200,000. test_batch check 26 keeps the example; the cycle set (current driver) is
 unchanged row by row (PASS 128, identical questions and nodes), the f1-testset-v2 gate is unchanged (its questions
 have no bound).
+
+## Options pruned (owner 2026-12-02)
+
+Owner rule: keep only options a real caller switches in normal use; a measured winner becomes the code, a loser is
+deleted (its record stays in TSUME's `reports/work`); experiments use a branch or a compile-time constant.
+
+| Kind | Before | After |
+| --- | --- | --- |
+| tsume-batch arguments | hash, nodes, post, in, out, cert, certnodes, certsteps, certoracle, rulef, threads, clearlog, ufz, multipv, maxlen, multipvnodes, pv, pvnodes | hash, nodes, post, in, out, rulef, threads, ufz, multipv, maxlen, pv |
+| question fields | id, qid, sfen, moves, position, nodes, rulef, cert, certNodes, certSteps, certOracle, listMoves, pv, ufz, multipv, multipvNodes, targetLen, targetSearch, maxlen | id, sfen, moves, nodes, rulef, listMoves, pv, ufz, multipv, maxlen |
+| answer fields removed | `cert`, `targetLen` / `withinTarget` / `belowTarget`, `pvOracle`, `"stop":"budget"` | |
+| USI options (fork) | ExactNodesLimit, RuleF2, PawnDropMateLegal | ExactNodesLimit (upstream PR branch) |
+| commands | tsume-batch, tsume-describe | tsume-batch |
+
+`pvnodes` was merged into `nodes`: the reconstruction (rule F's length and main line, the canonical line) gets the
+question's `nodes`, the same budget the driver sends; the driver never set `pvnodes`, so its answers do not change.
+An unknown batch argument is now an error, so a removed one is not silently ignored. `tests/cases.jsonl` and
+`usi_ref.py` take `sfen` + `moves`.

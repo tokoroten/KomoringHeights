@@ -604,75 +604,12 @@ struct Result {
   std::vector<Move> pv;
   /// pv が主線（Rust `designated_main_line` と同じ選び方）か。false なら、予算切れで USI の順の貪欲な手順
   bool canonical{false};
-  /// SolveTarget だけ: (a) 目標の手数 L 以内に詰むか、(b) L - 2 手以内に詰むか（kNo なら L が最短の証明）
-  Tri within{Tri::kUnknown};
-  Tri below{Tri::kUnknown};
-  /// oracle が自分で読んだ局面の数（表と近道で答えた問いは数えない。pvOracle）
-  std::uint64_t oracle_nodes{0};
 };
 
 /// 規約 F の詰み手数と主線（Rust `construct.rs` の組み立てと `exact.rs` の `designated_main_line`）
 class MainLine {
  public:
   MainLine(Oracle& oracle, std::size_t node_cap) : oracle_{oracle}, node_cap_{node_cap} {}
-
-  /**
-   * 目標の手数 L が分かっているときの有界の問い。(b) L - 2 手以内に詰むか（詰まなければ L が最短）を、小さい手数から
-   * 順に聞く（深さ優先の oracle は、小さい手数の表があると大きい手数の問いがずっと安い。L - 2 だけを直に聞くと、
-   * 17 手の行で 3 倍の局面数になった）。どれかで詰めばその手数が最短。どれも詰まなければ (a) L 手以内に詰むかを聞き、
-   * (c) L 手の主線を組む。L より上の手数は聞かない（目標が無いときは F2 の手数から上限を決める）。
-   * 予算切れは within / below が kUnknown（(c) の予算切れは canonical が false）で分かる。
-   */
-  Result SolveTarget(Node& n, int target) {
-    Result out;
-    const int parity = n.IsOrNode() ? 1 : 0;
-    // 手番と偶奇の合わない目標は、それ以下で最大の手番の偶奇の手数にする（L 手以内の詰みは L - 1 手以内の詰み。
-    // Solve と同じ）。(b) はその 2 手下（もとの L - 2 手以内と同じ）
-    if (target >= parity && (target - parity) % 2 != 0) {
-      --target;
-    }
-    if (target < parity) {
-      out.status = Tri::kNo;
-      out.within = Tri::kNo;
-      return out;
-    }
-    out.below = Tri::kNo;
-    int shorter = -1;
-    for (int b = parity; b <= target - 2; b += 2) {
-      const Tri r = oracle_.Mate(n, b);
-      if (r == Tri::kYes) {
-        out.below = Tri::kYes;
-        shorter = b;
-        break;
-      }
-      if (r == Tri::kUnknown) {
-        out.below = Tri::kUnknown;
-        break;
-      }
-    }
-    if (out.below == Tri::kYes) {
-      // 目標より短い詰み（最短は shorter）: その手数で主線を組む
-      auto r = Solve(n, shorter, true);
-      r.within = Tri::kYes;
-      r.below = Tri::kYes;
-      return r;
-    }
-    out.within = oracle_.Mate(n, target);
-    if (out.within != Tri::kYes) {
-      out.status = out.within;
-      return out;
-    }
-    if (out.below == Tri::kUnknown) {
-      out.status = Tri::kYes;
-      out.len = target;
-      out.minimal = false;  // 手数が決まらない: 手順は作らない
-      return out;
-    }
-    auto r = Solve(n, target, true);
-    r.within = out.within;
-    r.below = out.below;
-    return r;
-  }
 
   /// n（根）が upper 手以内に詰むなら、その手数と主線。len_known なら upper が最短の手数と分かっている（確かめるだけ）
   Result Solve(Node& n, int upper, bool len_known = false) {

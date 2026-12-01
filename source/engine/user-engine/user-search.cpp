@@ -26,13 +26,6 @@ std::atomic_bool g_path_key_init_flag;
 komori::NodeState g_search_result = komori::NodeState::kUnknown;
 /// TSUME fork: まとめ流しの最中は USI の結果行を出さない
 bool g_batch_mode = false;
-/// TSUME fork: 探索のあとに証明書を作るか、その予算、結果
-bool g_cert_mode = false;
-std::uint64_t g_cert_nodes = 0;
-std::uint64_t g_cert_steps = 0;
-std::uint64_t g_cert_oracle = 0;
-komori::CertificateResult g_cert_result;
-double g_cert_ms = 0;
 /// TSUME fork: 探索のあとに詰み手順を決定的に選び直すか（pv=canonical）、その予算と結果
 bool g_canon_mode = false;
 std::uint64_t g_canon_budget = 0;
@@ -43,17 +36,11 @@ std::uint64_t g_canon_nodes = 0;
 /// TSUME fork: 規約 F（F1 + F2、rulef=1）。KomoringHeights の F2 の探索のあとに rule_f1.hpp で手数と主線を決める
 bool g_f1_mode = false;
 std::uint64_t g_f1_budget = 0;
-/// rulef=1 の有界の問い（問いの targetLen）。-1 なら使わない
-int g_f1_target = -1;
 bool g_f1_tried = false;
 komori::rule_f1::Result g_f1_result;
 /// F1 の手数と主線に使ったノード数（oracle の局面 + KomoringHeights の有界探索）と、そのうち KomoringHeights の分
 std::uint64_t g_f1_nodes = 0;
-/// rulef=1: F1 の oracle が読んだ局面の数（pvOracle）
-std::uint64_t g_f1_oracle = 0;
 std::uint64_t g_f1_kh_nodes = 0;
-/// TSUME fork: 問い全体（探索、F1、主線）の局面数の上限（0 = 上限なし）。MultiPV の multipvNodes の残り
-std::uint64_t g_total_cap = 0;
 /// TSUME fork: 探索のあとの手順の組み立て（F1、主線）が、1 局面の手の数の上限を越えた（答えは探索のまま）
 bool g_recon_overflow = false;
 
@@ -129,8 +116,9 @@ void Search::clear() {
     komori::PathKeyInit();
   }
   g_option.Reload(Options);
-  komori::g_rule_f2.store(g_option.rule_f2);
-  g_pawn_drop_mate_legal = g_option.pawn_drop_mate_legal;
+  // TSUME fork: USI の探索は本来の規則（無駄合も応手、打ち歩詰めは反則）。規約 F と ufz は tsume-batch の問いだけ
+  komori::g_rule_f2.store(false);
+  g_pawn_drop_mate_legal = false;
 
 #if defined(USE_DEEP_DFPN)
   auto d = g_option.deep_dfpn_d_;
@@ -200,7 +188,6 @@ void Thread::search() {
     g_f1_tried = false;
     g_f1_result = komori::rule_f1::Result{};
     g_f1_nodes = 0;
-    g_f1_oracle = 0;
     g_f1_kh_nodes = 0;
     g_recon_overflow = false;
     // 探索そのものの手の数の上限越え（答えを "error" にする）。このあとの組み立ての上限越えは別に扱う
@@ -209,18 +196,6 @@ void Thread::search() {
     // 上限にならない
     const int proven_len = g_searcher.ProvenLen() >= 0 ? g_searcher.ProvenLen()
                                                        : static_cast<int>(g_searcher.BestMoves().size());
-    // 組み立ての予算: 問い全体の上限（MultiPV の multipvNodes の残り）があれば、その中で。nullopt なら残りが無い
-    const auto phase_budget = [](std::uint64_t budget) -> std::optional<std::uint64_t> {
-      if (g_total_cap == 0) {
-        return budget;
-      }
-      const auto now = Threads.nodes_searched();
-      if (now >= g_total_cap) {
-        return std::nullopt;
-      }
-      const auto left = g_total_cap - now;
-      return budget == 0 ? left : std::min(budget, left);
-    };
     // 規約 F（F1 + F2）: F2 の詰みの手数（または maxlen）以内で、F の手数と主線を決める
     if (g_f1_mode && Threads.size() == 1 && !search_overflow) {
       int upper = -1;
@@ -231,18 +206,12 @@ void Thread::search() {
         // F2 では maxlen 手以内に詰まなくても（予算切れでも）、F1 が無駄合を除くと maxlen 手以内に詰むことがある
         upper = g_option.root_max_len;
       }
-      if (g_f1_target >= 0) {
-        // 有界の問い: F2 の探索の答えによらず、目標の手数 L で (a) L 手以内の詰み、(b) L - 2 手以内の不詰を聞く
-        upper = g_f1_target;
-      }
-      const auto budget = phase_budget(g_f1_budget);
-      if (upper >= 0 && budget) {
+      if (upper >= 0) {
         const auto before = Threads.nodes_searched();
         // F2 の探索が根を詰ませなかった（有界の不詰、予算切れ）: 先に手数によらない不詰を確かめる
-        g_f1_result = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), upper, *budget, g_f1_nodes, true,
-                                             false, g_f1_target >= 0, result != komori::NodeState::kProven);
+        g_f1_result = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), upper, g_f1_budget, g_f1_nodes, true,
+                                             false, result != komori::NodeState::kProven);
         g_f1_kh_nodes = Threads.nodes_searched() - before;
-        g_f1_oracle = g_f1_result.oracle_nodes;
         g_f1_tried = true;
         if (komori::g_move_overflow.load()) {
           // oracle の手の一覧が切り詰められた: F1 の答えは使えない（探索の答えと F2 の手順のまま）
@@ -255,12 +224,12 @@ void Thread::search() {
     // 最短と確かめた詰みだけ選び直す（手数 L が最短でないと「攻方は最短、玉方は最長」の手順にならない）
     if (g_canon_mode && !g_f1_mode && Threads.size() == 1 && result == komori::NodeState::kProven &&
         g_searcher.MinLengthCertified() && !komori::g_depth_cutoff.load() && !search_overflow) {
-      if (const auto budget = phase_budget(g_canon_budget)) {
+      {
         const auto before = Threads.nodes_searched();
         const auto len = proven_len;
         // 主線は docs/rules.md の "Designated main line"（Rust の designated_main_line と同じ、rule_f1.hpp の MainLine）
         std::uint64_t used = 0;
-        auto r = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), len, *budget, used, false, true);
+        auto r = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), len, g_canon_budget, used, false, true);
         g_canon_tried = true;
         g_canon_ok = r.status == komori::rule_f1::Tri::kYes && r.canonical && r.len == len;
         if (komori::g_move_overflow.load()) {
@@ -273,12 +242,6 @@ void Thread::search() {
         g_canon_nodes = Threads.nodes_searched() - before;
       }
     }
-    if (g_cert_mode && Threads.size() == 1) {
-      const auto t0 = std::chrono::steady_clock::now();
-      g_cert_result =
-          g_searcher.BuildCertificate(rootPos, IsPosOrNode(rootPos), result, g_cert_nodes, g_cert_steps, g_cert_oracle);
-      g_cert_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    }
   }
 }
 
@@ -286,63 +249,62 @@ void Thread::search() {
 // TSUME fork: batch mode
 //
 //   tsume-batch [hash=<MB>] [nodes=<default budget>] [post=None|UpperBound|MinLength] [in=<path>] [out=<path>]
-//               [rulef=0|1|2] [threads=<N>] [clearlog=1|0] [cert=0|1] [certnodes=<extra nodes>] [certsteps=<builder
-//               steps>] [certoracle=<nodes per nm2 query>] [ufz=forbid|allow] [multipv=<N>] [multipvnodes=<total>]
+//               [rulef=0|1|2] [threads=<N>] [ufz=forbid|allow] [multipv=<N>|all] [maxlen=<plies>] [pv=kh|canonical]
 //
 // Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
-// line "end". Each question is searched with 1 thread, an exact node limit, and a cleared transposition table, so the
-// answer depends only on the question (and the hash size).
+// line "end". Each question is searched with 1 thread (threads=N: one shared table, rulef 0 / 2 only), an exact node
+// limit, and a cleared transposition table, so the answer depends only on the question (and the hash size). An unknown
+// batch argument is an error.
 //
-// Input fields : "id" (any JSON value, echoed; "qid" also accepted), "sfen" + optional "moves" (array of USI moves)
-//                or "position" (the USI position command without the word "position"), optional "nodes"
-//                (budget, 0 = unlimited), optional "rulef" (0; 2: rule F2, futile interpositions are no replies; 1: rule F
-//                classical = F1 + F2, lengths and main line from rule_f1.hpp after the F2 search, threads=1),
-//                optional "cert", "certNodes", "certSteps", "certOracle" (override the batch arguments).
-// Output fields: "id", "verdict" ("mate" | "nomate" | "unknown" | "error"), "state" (root NodeState), "nodes",
-//                "rootOr", "pv" and "pvComplete" (mate only; the PV is replayed from the root and is complete when
-//                every move is legal and it ends in mate, under rule F2 when rulef=2), "mateLen" (mate with a complete
-//                PV only), "mateLenMinimal" (post=MinLength only: true when the shortening finished, i.e. no budget
-//                stop and no depth cutoff), "depthCutoff" (true when the search reached the depth limit 4000; that
-//                cutoff counts as a repetition, so a nomate answer becomes "unknown"), "gc"/"gcRep" (GC calls of the
-//                regular / repetition table), "ttFull" (only when > 0: entries evicted because the regular table had
-//                no free slot, a sign that the hash is too small), "clearMs" (TT clear before the question), "ms" (wall
-//                time, not deterministic), "error". With cert=1 (or "cert": true in the question): "cert" = {"kind",
-//                "built", "certificate", "positions", "choices", "bytes", "steps", "searchNodes", "maxDepth", "reason",
-//                "ms"} for mate / nomate answers.
+// Input fields : "id" (any JSON value, echoed), "sfen" + optional "moves" (array of USI moves), optional "nodes"
+//                (the question's budget, 0 = unlimited: the search, the shortening (post) and the reconstruction of
+//                rule F's length and main line (rulef=1) or of the canonical line (pv=canonical) each get it), optional
+//                "rulef" (0; 2: rule F2, futile interpositions are no replies; 1: rule F classical = F1 + F2, lengths and
+//                main line from rule_f1.hpp after the F2 search, threads=1), "ufz", "multipv", "maxlen", "pv",
+//                "listMoves" (override the batch arguments; listMoves: "rootMoves", the root's moves in USI order).
+// Output fields: "id", "verdict" ("mate" | "nomate" | "notWithin" (maxlen) | "unknown" | "error"), "state" (root
+//                NodeState), "nodes", "rootOr", "pv" and "pvComplete" (mate only; the PV is replayed from the root and is
+//                complete when every move is legal and it ends in mate, under rule F2 when rulef != 0), "mateLen" (mate
+//                with a complete PV only), "mateLenMinimal" (post=MinLength only: true when the shortening finished, i.e.
+//                no budget stop and no depth cutoff), "depthCutoff" (true when the search reached the depth limit 4000;
+//                that cutoff counts as a repetition, so a nomate answer becomes "unknown"), "gc"/"gcRep" (GC calls of the
+//                regular / repetition table), "ttFull" (only when > 0: entries evicted because the regular table had no
+//                free slot, a sign that the hash is too small), "clearMs" (TT clear before the question), "ms" (wall
+//                time, not deterministic), "error".
 //
 // ufz=allow (or "ufz": "allow" / true in the question): pawn-drop mate (打ち歩詰め) is legal, for both sides
 // (Position::legal_drop answers true; a pawn drop is then legal unless it is 二歩 or has no further move). A position
 // with no legal reply after such a drop is mate. Default forbid (the real rule); with forbid every byte of the answer is
-// as before. Certificates need ufz=forbid. The answer carries "ufz":"allow".
+// as before. The answer carries "ufz":"allow".
 //
-// multipv=N (N >= 1, or "multipv" in the question; 0 = off, the default): the root must be an attack node (attacker to
-// move). Every legal check of the root is listed (KomoringHeights' own move generation: CHECKS_ALL, so a board move and
-// its promotion are two checks; pawn, bishop and rook non-promotions included), in USI byte order, and searched in
-// that order one by one as a question of its own: the position after the check, an AND root, a cleared table, the
-// question's "nodes" as its budget (capped by what is left of multipvnodes / "multipvNodes", the question's total,
-// 0 = unlimited), the batch's post level and rulef / ufz. The listing stops after N mates ("stop":"multipv"), when the
-// total budget is spent ("stop":"budget"), or after the last check ("stop":"all"). Answer: "id", "verdict" ("mate"
-// when a mate is listed, "nomate" when every check was searched and refuted, else "unknown"), "multipv", "rootOr",
+// multipv=N (N >= 1, or "multipv" in the question, "all" for every check; 0 = off, the default): the root must be an
+// attack node (attacker to move). Every legal check of the root is listed (KomoringHeights' own move generation:
+// CHECKS_ALL, so a board move and its promotion are two checks; pawn, bishop and rook non-promotions included), in USI
+// byte order, and searched in that order one by one as a question of its own: the position after the check, an AND
+// root, a cleared table, the question's "nodes" as its budget, the batch's post level and rulef / ufz. The listing stops
+// after N mates ("stop":"multipv") or after the last check ("stop":"all"). Answer: "id", "verdict" ("mate" when a mate
+// is listed, "nomate" / "notWithin" when every check was searched and refuted, else "unknown"), "multipv", "rootOr",
 // "rootSfen", "checks" (the number of legal checks), "stop", "nodes" (the sum), "mates": [{"move", "mateLen" (plies
 // from the root, the check included; only with a complete PV), "lenMinimal" (true when that length is proven minimal:
 // post=MinLength finished the shortening, or the check mates at once), "pvComplete", "pv" (from the root, the check
 // first), "hand" (the attacker's hand where the PV ends, SFEN hand notation, "-" when empty; under rulef=2 the futile
 // drops are not played), "komaAmari" (that hand is not empty), "endsPawnDrop" (the PV's last move is a pawn drop;
 // under ufz=allow that last move is a pawn-drop mate, 打ち歩詰め under the real rule), "twin" (the promotion twin of the
-// check, when it is listed as a mate too), "nodes", "depthCutoff" (only when true)}], "refuted": [{"move", "nodes"}],
-// "unknown": [{"move", "nodes", "depthCutoff" (only when true)}], "unsearched": ["usi", ...] (checks not searched
-// after the stop), "errors": [{"move", "error"}], "ms". Certificates are not made with multipv. "endsPawnDrop" is given
-// only with a complete PV. multipvNodes bounds the whole listing, the rulef=1 / pv=canonical phases included.
+// check, when it is listed as a mate too), "nodes", "depthCutoff" (only when true)}], "refuted" / "notWithin":
+// [{"move", "nodes"}], "unknown": [{"move", "nodes", "depthCutoff" (only when true)}], "unsearched": ["usi", ...]
+// (checks not searched after the stop), "errors": [{"move", "error"}], "ms". "endsPawnDrop" is given only with a
+// complete PV.
 //
 // rulef=1 answers: "mateLen" is the length F1 proved (minimal when "mateLenMinimal"), present even when the main line
-// did not fit in pvnodes; "pvLen" is the length of the complete PV printed (the F2 line when F1's main line is missing,
-// so not rule F's length); a MultiPV entry counts the check in both. targetLen / maxlen of the other parity than the
-// root's mean the largest length of the root's parity below them. "pvOverflow": true when only the reconstruction
-// (F1, pv=canonical) met a node with more than 110 moves (the answer stays the search's).
+// did not fit in the budget; "pvLen" is the length of the complete PV printed (the F2 line when F1's main line is
+// missing, so not rule F's length); "pvNodes" the nodes of the F1 phase; a MultiPV entry counts the check in both
+// lengths. A maxlen of the other parity than the root's means the largest length of the root's parity below it.
+// "pvOverflow": true when only the reconstruction (F1, pv=canonical) met a node with more than 110 moves (the answer
+// stays the search's).
 // The moves of a question are checked against the legal moves (a drop on a dead rank is an error). On exit the batch
-// restores the USI options it changed (except Threads and USI_Hash, applied by isready), the rules (RuleF2,
-// PawnDropMateLegal) and the searcher's options (maxlen); the table is cleared when the next search runs under other
-// rules than those that filled it, and a saved table carries the rules in effect.
+// restores the USI options it changed (except Threads and USI_Hash, applied by isready), the real rules (no rule F,
+// pawn-drop mate illegal) and the searcher's options (maxlen); the table is cleared when the next search runs under
+// other rules than those that filled it, and a saved table carries the rules in effect.
 // ---------------------------------------------------------------------------
 namespace {
 /// 根 `root` から `pv` を並べて、どの手も合法で、詰み（rule_f2 なら無駄合だけの局面も詰み）で終わるか
@@ -531,17 +493,10 @@ std::optional<std::string> BatchSetPosition(Position& pos,
 /// TSUME fork: 問いの行の欄のうち、ufz と multipv（まとめ流しの引数を上書き）
 struct BatchExtra {
   std::int64_t maxlen{-1};
-  /// rulef=1 の有界の問い: 目標の手数（Rust の matePly）。-1 なら使わない
-  std::int64_t target_len{-1};
-  /// targetLen のときの F2 の探索: true（既定、"full"）なら普通の探索（置換表が温まり、F1 の近道と手の順が効く）、
-  /// false（"bounded"）なら L 手以内だけで KH の手数の最小化をしない。測定では bounded は KH の局面数が 1/4 になるが、
-  /// F1 の局面数が増え、合計は同じか多い（17 手の行で F1 が 1.8 倍）
-  bool target_full_search{true};
   bool list_moves{false};
   bool canonical{false};
   bool ufz_allow{false};
   std::uint64_t multipv{0};
-  std::uint64_t multipv_nodes{0};
 };
 
 std::optional<std::string> BatchParse(const std::string& line,
@@ -550,18 +505,14 @@ std::optional<std::string> BatchParse(const std::string& line,
                                       std::string& sfen,
                                       std::vector<std::string>& moves,
                                       std::uint64_t& nodes,
-                                      bool& cert,
-                                      int& rulef,
-                                      std::uint64_t& cert_nodes,
-                                      std::uint64_t& cert_steps,
-                                      std::uint64_t& cert_oracle) {
+                                      int& rulef) {
   std::map<std::string, std::string> obj;
   if (!komori::tjson::ParseObject(line, obj)) {
     return std::string{"bad json"};
   }
   {
     // id はそのまま返すので、文字列（引用し直す）か数・true・false・null だけ受け付ける
-    const std::string raw = obj.count("id") ? obj["id"] : obj.count("qid") ? obj["qid"] : std::string{};
+    const std::string raw = obj.count("id") ? obj["id"] : std::string{};
     if (!raw.empty()) {
       if (raw.front() == '"') {
         id = komori::tjson::Quote(*komori::tjson::DecodeString(raw));
@@ -585,9 +536,6 @@ std::optional<std::string> BatchParse(const std::string& line,
       return std::string{"bad rulef (0, 1 or 2)"};
     }
     rulef = static_cast<int>(*v);
-  }
-  if (obj.count("cert")) {
-    cert = (obj["cert"] == "true" || obj["cert"] == "1");
   }
   if (obj.count("listMoves")) {
     extra.list_moves = (obj["listMoves"] == "true" || obj["listMoves"] == "1");
@@ -616,20 +564,6 @@ std::optional<std::string> BatchParse(const std::string& line,
     extra.multipv = std::numeric_limits<std::uint64_t>::max();
     obj.erase("multipv");
   }
-  if (obj.count("targetLen")) {
-    const auto v = komori::tjson::DecodeUint(obj["targetLen"]);
-    if (!v || *v >= static_cast<std::uint64_t>(komori::kDepthMax)) {
-      return std::string{"bad targetLen"};
-    }
-    extra.target_len = static_cast<std::int64_t>(*v);
-  }
-  if (obj.count("targetSearch")) {
-    const auto v = komori::tjson::DecodeString(obj["targetSearch"]);
-    if (!v || (*v != "bounded" && *v != "full")) {
-      return std::string{"bad targetSearch (bounded or full)"};
-    }
-    extra.target_full_search = *v == "full";
-  }
   if (obj.count("maxlen")) {
     const auto v = komori::tjson::DecodeUint(obj["maxlen"]);
     if (!v || *v >= static_cast<std::uint64_t>(komori::kDepthMax)) {
@@ -637,27 +571,12 @@ std::optional<std::string> BatchParse(const std::string& line,
     }
     extra.maxlen = static_cast<std::int64_t>(*v);
   }
-  for (const auto& [name, target] : {std::pair<const char*, std::uint64_t*>{"multipv", &extra.multipv},
-                                     std::pair<const char*, std::uint64_t*>{"multipvNodes", &extra.multipv_nodes}}) {
-    if (obj.count(name)) {
-      const auto v = komori::tjson::DecodeUint(obj[name]);
-      if (!v) {
-        return std::string{"bad "} + name;
-      }
-      *target = *v;
+  if (obj.count("multipv")) {
+    const auto v = komori::tjson::DecodeUint(obj["multipv"]);
+    if (!v) {
+      return std::string{"bad multipv"};
     }
-  }
-  // 証明書を作る予算（問いごとに上書き）: certNodes（追加の探索ノード）、certSteps（作る手順の数）、certOracle
-  for (const auto& [name, target] : {std::pair<const char*, std::uint64_t*>{"certNodes", &cert_nodes},
-                                     std::pair<const char*, std::uint64_t*>{"certSteps", &cert_steps},
-                                     std::pair<const char*, std::uint64_t*>{"certOracle", &cert_oracle}}) {
-    if (obj.count(name)) {
-      const auto v = komori::tjson::DecodeUint(obj[name]);
-      if (!v) {
-        return std::string{"bad "} + name;
-      }
-      *target = *v;
-    }
+    extra.multipv = *v;
   }
   if (obj.count("sfen")) {
     const auto v = komori::tjson::DecodeString(obj["sfen"]);
@@ -671,30 +590,6 @@ std::optional<std::string> BatchParse(const std::string& line,
         return std::string{"bad moves"};
       }
       moves = *mv;
-    }
-    return std::nullopt;
-  }
-  if (obj.count("position")) {
-    const auto v = komori::tjson::DecodeString(obj["position"]);
-    if (!v) {
-      return std::string{"bad position"};
-    }
-    std::istringstream ps(*v);
-    std::string token;
-    ps >> token;
-    if (token == "startpos") {
-      sfen = SFEN_HIRATE;
-      ps >> token;  // "moves"
-    } else {
-      if (token != "sfen") {
-        sfen += token + " ";
-      }
-      while (ps >> token && token != "moves") {
-        sfen += token + " ";
-      }
-    }
-    while (ps >> token) {
-      moves.push_back(token);
     }
     return std::nullopt;
   }
@@ -718,7 +613,7 @@ struct MpvChild {
   std::uint64_t f1_nodes{0};
   /// F1 が詰みを示した（手順が無くても）。f1_len はその手数（子の局面から）
   bool f1_yes{false};
-  /// 探索・F1・主線の合計（multipvNodes の勘定）
+  /// 探索・F1・主線の合計
   std::uint64_t total_nodes{0};
 };
 
@@ -732,8 +627,6 @@ MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes
   komori::tt::g_tt_full_evictions.store(0);
   komori::tt::g_gc_count_repetition.store(0);
   g_search_result = komori::NodeState::kUnknown;
-  g_cert_mode = false;
-  g_cert_result = komori::CertificateResult{};
   komori::g_move_overflow.store(false);
   komori::g_depth_cutoff.store(false);
   g_root_or_override = 0;
@@ -755,7 +648,7 @@ MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes
     out.pv = g_canon_ok ? g_canon_pv : g_searcher.BestMoves();
   }
   if (g_f1_mode && !g_f1_tried && out.state != komori::NodeState::kProven && g_option.root_max_len >= 0) {
-    // F1 が走らなかった（multipvNodes の残りが無い）: F2 で maxlen 手以内に詰まなくても、F では詰むかもしれない
+    // F1 が走らなかった（深さの打ち切り、手の数の上限越え）: F2 で maxlen 手以内に詰まなくても、F では詰むかもしれない
     out.state = komori::NodeState::kUnknown;
   }
   if (g_f1_tried) {
@@ -792,7 +685,6 @@ std::string RunMultiPv(Position& pos,
                        const std::vector<std::string>& moves,
                        std::uint64_t nodes,
                        std::uint64_t multipv,
-                       std::uint64_t total_nodes,
                        int rulef,
                        bool ufz_allow,
                        const std::string& post,
@@ -856,15 +748,6 @@ std::string RunMultiPv(Position& pos,
       stop = "multipv";
       break;
     }
-    std::uint64_t budget = nodes;
-    if (total_nodes != 0) {
-      if (used >= total_nodes) {
-        stop = "budget";
-        break;
-      }
-      const auto left = total_nodes - used;
-      budget = budget == 0 ? left : std::min(budget, left);
-    }
     auto child_moves = moves;
     child_moves.push_back(checks[i]);
     if (auto e = BatchSetPosition(pos, states, sfen, child_moves)) {
@@ -872,10 +755,7 @@ std::string RunMultiPv(Position& pos,
       continue;
     }
     const Move check = check_moves[i].second;
-    // 探索のあとの F1・主線も、問いの合計の残りの中で
-    g_total_cap = total_nodes != 0 ? total_nodes - used : 0;
-    auto child = SearchMpvChild(pos, states, budget);
-    g_total_cap = 0;
+    auto child = SearchMpvChild(pos, states, nodes);
     used += child.total_nodes;
     if (child.overflow) {
       errors.emplace_back(checks[i],
@@ -1039,19 +919,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   std::string post = "None";
   std::string in_path;
   std::string out_path;
-  bool cert_default = false;
-  std::uint64_t cert_nodes = 10000000;
-  std::uint64_t cert_steps = 1000000;
-  std::uint64_t cert_oracle = 200000;
   int rulef_default = 0;
-  bool clear_log = true;
   std::uint64_t threads = 1;
   bool ufz_default = false;
   std::uint64_t multipv_default = 0;
-  std::uint64_t multipv_nodes_default = 0;
   bool canon_default = false;
   std::int64_t maxlen_default = -1;
-  std::uint64_t canon_budget = 0;
   std::string arg;
   // 例外は使えない（-fno-exceptions）ので、数は DecodeUint で読む
   bool bad_arg = false;
@@ -1084,22 +957,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       in_path = val;
     } else if (key == "out") {
       out_path = val;
-    } else if (key == "cert") {
-      cert_default = (val == "1" || val == "true");
-    } else if (key == "certnodes") {
-      read_uint(val, cert_nodes);
-    } else if (key == "certsteps") {
-      read_uint(val, cert_steps);
-    } else if (key == "certoracle") {
-      read_uint(val, cert_oracle);
     } else if (key == "rulef") {
       read_uint(val, num);
       rulef_default = num <= 2 ? static_cast<int>(num) : -1;
     } else if (key == "threads") {
       read_uint(val, threads);
       threads = std::max<std::uint64_t>(1, std::min<std::uint64_t>(threads, 512));
-    } else if (key == "clearlog") {
-      clear_log = (val == "1" || val == "true");
     } else if (key == "ufz") {
       // 打ち歩詰めを合法とする（allow）か、本来の規則（forbid、既定）か
       if (val == "allow" || val == "1" || val == "true") {
@@ -1122,8 +985,6 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
         bad_arg = true;
       }
       maxlen_default = static_cast<std::int64_t>(v);
-    } else if (key == "multipvnodes") {
-      read_uint(val, multipv_nodes_default);
     } else if (key == "pv") {
       // canonical: 最短と確かめた詰みの手順を、USI の順で決定的に選び直す。kh（既定）: KomoringHeights の手順のまま
       if (val == "canonical") {
@@ -1133,8 +994,9 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       } else {
         bad_arg = true;
       }
-    } else if (key == "pvnodes") {
-      read_uint(val, canon_budget);
+    } else {
+      // 知らない引数は誤り（消した引数を黙って無視しない）
+      bad_arg = true;
     }
   }
   if (bad_arg) {
@@ -1167,7 +1029,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   }
   // 1 スレッドなので、問いごとの表の消去は使い始めたエントリだけでよい（全体を消したのと同じ中身になる）
   // 使った分だけ消すログは 1 スレッド用（通常表のエントリを作る手に共通のロックが無い）
-  g_searcher.SetUsedEntryLog(clear_log && threads == 1);
+  g_searcher.SetUsedEntryLog(threads == 1);
   // どの経路で抜けても、まとめ流し用の状態を戻す（ログは 1 スレッド用なので、後の普通の探索に残さない）
   // 問いの規則（ufz、rulef）、手数の上限（maxlen、MultiPV の子の上限）、予算、PostSearchLevel は g_option を通して
   // 探索側（g_searcher）にも写っているので、USI のオプションから読み直して探索側にも渡す。置換表は、規則が変われば
@@ -1183,14 +1045,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       g_option.Reload(Options);
       g_option.silent = false;
       g_option.root_max_len = -1;
-      komori::g_rule_f2.store(g_option.rule_f2);
-      g_pawn_drop_mate_legal = g_option.pawn_drop_mate_legal;
+      komori::g_rule_f2.store(false);
+      g_pawn_drop_mate_legal = false;
       g_searcher.SetOption(g_option);
       g_root_or_override = -1;
       g_canon_mode = false;
       g_f1_mode = false;
-      g_f1_target = -1;
-      g_total_cap = 0;
       komori::g_rule_f_memo.store(false);
     }
   } batch_state_guard{saved_options};
@@ -1235,20 +1095,14 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     std::string sfen;
     std::vector<std::string> moves;
     std::uint64_t nodes = default_nodes;
-    bool cert = cert_default;
     int rulef = rulef_default;
-    std::uint64_t q_cert_nodes = cert_nodes;
-    std::uint64_t q_cert_steps = cert_steps;
-    std::uint64_t q_cert_oracle = cert_oracle;
     BatchExtra extra;
     extra.ufz_allow = ufz_default;
     extra.canonical = canon_default;
     extra.maxlen = maxlen_default;
     extra.multipv = multipv_default;
-    extra.multipv_nodes = multipv_nodes_default;
     // 例外は使えない（-fno-exceptions）ので、読み取りはどれも誤りを値で返す
-    auto error =
-        BatchParse(line, extra, id, sfen, moves, nodes, cert, rulef, q_cert_nodes, q_cert_steps, q_cert_oracle);
+    auto error = BatchParse(line, extra, id, sfen, moves, nodes, rulef);
     // 打ち歩詰めの扱いは、問いの手（moves）を読む前に決める（緩めた規則では打ち歩詰めの手も合法）
     g_pawn_drop_mate_legal = !error && extra.ufz_allow;
     if (!error) {
@@ -1268,18 +1122,10 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":\"rulef=1 needs threads=1\"}" << std::endl;
       continue;
     }
-    if (extra.target_len >= 0 && (rulef != 1 || extra.multipv > 0 || cert ||
-                                  (extra.maxlen >= 0 && extra.maxlen != extra.target_len))) {
-      *out << "{\"id\":" << id
-           << ",\"verdict\":\"error\",\"error\":\"targetLen needs rulef=1, multipv=0, no certificate and no other "
-              "maxlen\"}"
-           << std::endl;
-      continue;
-    }
-    g_option.rule_f2 = (rulef != 0);
-    komori::g_rule_f2.store(g_option.rule_f2);
+    komori::g_rule_f2.store(rulef != 0);
     g_canon_mode = extra.canonical && threads == 1;
-    g_canon_budget = canon_budget == 0 ? (nodes == 0 ? 0 : nodes) : canon_budget;
+    // 手順の組み立て（F1、pv=canonical）の予算は問いの nodes（探索と同じ。0 = 上限なし）
+    g_canon_budget = nodes;
     g_f1_mode = rulef == 1;
     g_f1_budget = g_canon_budget;
     komori::g_rule_f_memo.store(g_f1_mode);
@@ -1287,24 +1133,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     komori::g_rule_f_memo_cap.store(std::max<std::size_t>(
         static_cast<std::size_t>((std::max<std::uint64_t>(hash_mb, 16) << 20) / 16 / 48), std::size_t{1} << 20));
     if (extra.multipv > 0) {
-      if (cert) {
-        *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":\"certificates need multipv=0\"}" << std::endl;
-        continue;
-      }
-      *out << RunMultiPv(pos, states, id, sfen, moves, nodes, extra.multipv, extra.multipv_nodes, rulef, extra.ufz_allow,
-                         post, extra.maxlen)
+      *out << RunMultiPv(pos, states, id, sfen, moves, nodes, extra.multipv, rulef, extra.ufz_allow, post, extra.maxlen)
            << std::endl;
       g_option.root_max_len = -1;
       continue;
     }
     g_option.root_max_len = static_cast<std::int32_t>(extra.maxlen);
-    // targetLen: F2 の探索は L 手以内だけ（KH の手数の最小化はしない）。F の手数と主線は L で有界に聞く
-    g_f1_target = static_cast<int>(extra.target_len);
-    const auto saved_post = g_option.post_search_level;
-    if (extra.target_len >= 0 && !extra.target_full_search) {
-      g_option.root_max_len = static_cast<std::int32_t>(extra.target_len);
-      g_option.post_search_level = komori::PostSearchLevel::kNone;
-    }
     const bool root_or = IsPosOrNode(pos);
     const std::string root_sfen = pos.sfen();
     // listMoves: 根の手（KomoringHeights の MovePicker、RuleF2 なら無駄合を除いた応手）を USI の順で
@@ -1319,7 +1153,6 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     }
     g_option.nodes_limit = nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes;
     g_searcher.SetOption(g_option);
-    g_option.post_search_level = saved_post;
     const auto tc0 = std::chrono::steady_clock::now();
     g_searcher.Clear();
     const auto clear_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tc0);
@@ -1327,14 +1160,6 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     komori::tt::g_tt_full_evictions.store(0);
     komori::tt::g_gc_count_repetition.store(0);
     g_search_result = komori::NodeState::kUnknown;
-    // 証明書は TSUME の検査器の規約（無駄合も応手、打ち歩詰めは反則）で作るので、無駄合を除いた探索や、打ち歩詰めを
-    // 合法とした探索からは作れない
-    g_cert_mode = cert && rulef == 0 && threads == 1 && !extra.ufz_allow;
-    g_cert_nodes = q_cert_nodes;
-    g_cert_steps = q_cert_steps;
-    g_cert_oracle = q_cert_oracle;
-    g_cert_result = komori::CertificateResult{};
-    g_cert_ms = 0;
 
     komori::g_move_overflow.store(false);
     komori::g_depth_cutoff.store(false);
@@ -1346,7 +1171,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     const auto t1 = std::chrono::steady_clock::now();
 
     const auto state = g_search_result;
-    const auto searched = Threads.nodes_searched() - g_cert_result.search_nodes - g_canon_nodes - g_f1_kh_nodes;
+    const auto searched = Threads.nodes_searched() - g_canon_nodes - g_f1_kh_nodes;
     const bool depth_cutoff = komori::g_depth_cutoff.load();
     std::string verdict = "unknown";
     if (state == komori::NodeState::kProven) {
@@ -1363,23 +1188,10 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     const bool f1_line = f1_mate && (g_f1_result.len == 0 || !g_f1_result.pv.empty());
     if (f1_mate) {
       verdict = "mate";
-    } else if (g_f1_target >= 0) {
-      // 有界の問い: (a) が no なら L 手以内には詰まない、unknown なら予算切れ
-      verdict = g_f1_tried && g_f1_result.within == Tri::kNo ? "notWithin" : "unknown";
     } else if (g_f1_tried && state != komori::NodeState::kProven && g_f1_result.status != Tri::kNo) {
       verdict = "unknown";
     }
     g_option.root_max_len = -1;
-    const int target_len = g_f1_target;
-    g_f1_target = -1;
-
-    if (cert && (rulef != 0 || threads != 1 || extra.ufz_allow) && (verdict == "mate" || verdict == "nomate")) {
-      g_cert_result.kind = verdict == "mate" ? "m1" : "nm2";
-      g_cert_result.built = false;
-      g_cert_result.reason = rulef != 0         ? "certificates need rulef=0"
-                             : extra.ufz_allow ? "certificates need ufz=forbid"
-                                               : "certificates need threads=1";
-    }
 
     if (komori::g_move_overflow.load()) {
       *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":\"more than " << komori::kMaxCheckMovesPerNode
@@ -1399,18 +1211,6 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     }
     if (extra.maxlen >= 0) {
       os << ",\"maxlen\":" << extra.maxlen;
-    }
-    if (target_len >= 0) {
-      // (a) withinTarget: L 手以内に詰むか。(b) belowTarget: L - 2 手以内に詰むか（no なら L が最短）。unknown は予算切れ
-      const auto tri = [](Tri t) { return t == Tri::kYes ? "yes" : t == Tri::kNo ? "no" : "unknown"; };
-      os << ",\"targetLen\":" << target_len << ",\"withinTarget\":\"" << (g_f1_tried ? tri(g_f1_result.within) : "unknown")
-         << "\"";
-      if (g_f1_tried && g_f1_result.within == Tri::kYes) {
-        os << ",\"belowTarget\":\"" << tri(g_f1_result.below) << "\"";
-      }
-      if (verdict != "mate") {
-        os << ",\"pvNodes\":" << g_f1_nodes << ",\"pvOracle\":" << g_f1_oracle;
-      }
     }
     if (extra.list_moves) {
       os << ",\"rootMoves\":[";
@@ -1448,7 +1248,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
         // F の手数は、小さい手数をすべて退けたときだけ最短。主線は Rust の designated_main_line と同じ選び方
         os << ",\"mateLenMinimal\":" << (f1_mate && g_f1_result.minimal ? "true" : "false")
            << ",\"pvCanonical\":" << (complete && f1_line && g_f1_result.canonical ? "true" : "false")
-           << ",\"pvNodes\":" << g_f1_nodes << ",\"pvOracle\":" << g_f1_oracle;
+           << ",\"pvNodes\":" << g_f1_nodes;
       } else if (post == "MinLength") {
         os << ",\"mateLenMinimal\":"
            << (complete && g_searcher.MinLengthCertified() && !depth_cutoff ? "true" : "false");
@@ -1456,9 +1256,9 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       if (g_canon_mode && rulef != 1) {
         os << ",\"pvCanonical\":" << (g_canon_ok ? "true" : "false") << ",\"pvNodes\":" << g_canon_nodes;
       }
-    } else if (rulef == 1 && g_f1_tried && target_len < 0) {
+    } else if (rulef == 1 && g_f1_tried) {
       // F1 が走って詰みと言えなかった（maxlen の問いなど）: F1 の局面数
-      os << ",\"pvNodes\":" << g_f1_nodes << ",\"pvOracle\":" << g_f1_oracle;
+      os << ",\"pvNodes\":" << g_f1_nodes;
     }
     if (depth_cutoff) {
       os << ",\"depthCutoff\":true";
@@ -1466,21 +1266,6 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     if (g_recon_overflow) {
       // 手順の組み立て（F1、主線）だけが読んだ局面で手の数の上限を越えた。答えは探索のまま、手順は主線でない
       os << ",\"pvOverflow\":true";
-    }
-    if (cert && !g_cert_result.kind.empty()) {
-      const auto& c = g_cert_result;
-      os << ",\"cert\":{\"kind\":\"" << c.kind << "\",\"built\":" << (c.built ? "true" : "false");
-      if (c.built) {
-        os << ",\"certificate\":" << komori::tjson::Quote(c.certificate);
-      } else {
-        os << ",\"reason\":" << komori::tjson::Quote(c.reason);
-      }
-      if (!c.method.empty()) {
-        os << ",\"method\":\"" << c.method << "\"";
-      }
-      os << ",\"positions\":" << c.positions << ",\"choices\":" << c.choices << ",\"bytes\":" << c.bytes
-         << ",\"steps\":" << c.steps << ",\"searchNodes\":" << c.search_nodes << ",\"maxDepth\":" << c.max_depth
-         << ",\"ms\":" << static_cast<std::uint64_t>(g_cert_ms) << "}";
     }
     os << ",\"gc\":" << komori::tt::g_gc_count_regular.load()
        << ",\"gcRep\":" << komori::tt::g_gc_count_repetition.load() << ",\"clearMs\":" << clear_ms.count();
@@ -1495,35 +1280,5 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   g_batch_mode = false;
 }
 
-// TSUME fork (debug): tsume-describe [verbose=1] -- reads {"sfen", "certificate"} per line from stdin and prints what
-// the certificate proves under this engine's move generation (the same rules as TSUME's checker).
-void tsume_describe_cmd(std::istringstream& is) {
-  bool verbose = false;
-  std::string arg;
-  while (is >> arg) {
-    if (arg == "verbose=1") {
-      verbose = true;
-    }
-  }
-  is_ready();
-  std::string line;
-  while (std::getline(std::cin, line)) {
-    if (line == "end") {
-      break;
-    }
-    std::map<std::string, std::string> obj;
-    if (!komori::tjson::ParseObject(line, obj) || !obj.count("sfen") || !obj.count("certificate")) {
-      std::cout << "bad line" << std::endl;
-      continue;
-    }
-    const auto sfen = komori::tjson::DecodeString(obj["sfen"]);
-    const auto cert = komori::tjson::DecodeString(obj["certificate"]);
-    if (!sfen || !cert) {
-      std::cout << "bad line" << std::endl;
-      continue;
-    }
-    std::cout << komori::DescribeCertificate(*sfen, *cert, verbose) << std::endl;
-  }
-}
 
 #endif  // USER_ENGINE
