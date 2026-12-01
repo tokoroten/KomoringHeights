@@ -717,7 +717,9 @@ std::pair<Move, MateLen> KomoringHeights::GetBestMoveOrNode(Node& n, MateLen len
 
   // exact, !exact の両方のケースで len 手以下の詰みになるような手を返せば良い
   if (result.Pn() != 0 || result.Len() + 1 > len) {
-    std::this_thread::sleep_for(std::chrono::seconds(1));
+    // TSUME fork: 上流はここで 1 秒眠っていた（25f2b111 から。手順の組み立てを諦める道で、答えには関わらず、USI や
+    // 多スレッドもこれを当てにしていない。AND 節点の同じ道は眠らない）。keepTable で根が詰みと分かっている表に、
+    // 予算 1 ノードの問い（regionReplies の listMoves）が来ると、手ごとに 1 秒ずつ止まっていた（2026-12-02 に削除）
     return {MOVE_NONE, kDepthMaxMateLen};
   }
 
