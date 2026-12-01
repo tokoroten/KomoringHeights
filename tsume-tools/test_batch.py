@@ -69,6 +69,10 @@ only them.
  24. A budget-limited PV reconstruction never replaces a complete mate line by a prefix (post=MinLength, budgets
      around the end of the shortening on four fixtures: every mate answer has a complete PV), and a MultiPV entry
      carries endsPawnDrop only with a complete PV.
+ 25. Rule F on the 13 positions of shtsume issue #15 (tests/issue15.tsv: useless interpositions on a line, chained
+     drops, a pinned knight): rulef=1 mates in 1, P1 - P3 (the king has another evasion) in 3 with TSUME's Rust first
+     moves; rulef=2 and rulef=0 keep their lengths (P1 7, P2 5, P3 9 under F2; 5 - 13 plies without rule F); every
+     length minimal.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -135,6 +139,29 @@ def go_mate_after_batch(binary, args, question, sfen, timeout=300):
         pass
     p.wait(timeout=timeout)
     return last
+
+
+def issue15_check(binary, hash_mb):
+    """Check 25: the 13 positions of shtsume issue #15 under rulef=1 / 2 / 0."""
+    rows = [l.rstrip('\n').split('\t') for l in open(os.path.join(HERE, 'tests', 'issue15.tsv'), encoding='utf-8')
+            if l.strip() and not l.startswith('#')]
+    # id -> (rulef=1, rulef=2, rulef=0) lengths
+    expect = {'A1': (1, 1, 7), 'A2': (1, 1, 7), 'B1': (1, 1, 11), 'B2': (1, 1, 11), 'C1': (1, 1, 5), 'C2': (1, 1, 13),
+              'D1': (1, 1, 9), 'E1': (1, 1, 9), 'D2': (1, 1, 9), 'P1': (3, 7, 7), 'P2': (3, 5, 5), 'P3': (3, 9, 9),
+              'X': (1, 1, 9)}
+    first = {'P1': ('5d5a', '5d5a+'), 'P2': ('1g4d',), 'P3': ('7c7i',)}
+    probs = []
+    for k, rulef in enumerate((1, 2, 0)):
+        rs = run_batch(binary, [json.dumps({'id': r[0], 'sfen': r[1]}) for r in rows], hash_mb,
+                       f'post=MinLength pv=canonical nodes=5000000 pvnodes=20000000 rulef={rulef}')
+        for r in rs:
+            if r['verdict'] != 'mate' or r.get('mateLen') != expect[r['id']][k] or not r.get('mateLenMinimal') or \
+                    not r.get('pvComplete') or (rulef == 1 and r['id'] in first and r['pv'][0] not in first[r['id']]):
+                probs.append((rulef, r['id'], r['verdict'], r.get('mateLen'), r.get('pv', [])[:1]))
+    ok = not probs
+    print(f'25. shtsume issue #15 under rule F: {len(rows)} positions x 3 rules, problems {probs[:4]}',
+          'ok' if ok else 'FAIL')
+    return int(not ok)
 
 
 def review_checks(binary, hash_mb):
@@ -765,6 +792,8 @@ def main():
     ok = not probs18
     print(f'18. chained pawn interpositions: {len(chains)} rows, problems {probs18[:4]}', 'ok' if ok else 'FAIL')
     fails += not ok
+    # 25. shtsume issue #15 positions under rule F
+    fails += issue15_check(binary, hash_mb)
     fails += review_checks(binary, hash_mb)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)

@@ -49,6 +49,8 @@ bool g_f1_tried = false;
 komori::rule_f1::Result g_f1_result;
 /// F1 の手数と主線に使ったノード数（oracle の局面 + KomoringHeights の有界探索）と、そのうち KomoringHeights の分
 std::uint64_t g_f1_nodes = 0;
+/// rulef=1: F1 の oracle が読んだ局面の数（pvOracle）
+std::uint64_t g_f1_oracle = 0;
 std::uint64_t g_f1_kh_nodes = 0;
 /// TSUME fork: 問い全体（探索、F1、主線）の局面数の上限（0 = 上限なし）。MultiPV の multipvNodes の残り
 std::uint64_t g_total_cap = 0;
@@ -198,6 +200,7 @@ void Thread::search() {
     g_f1_tried = false;
     g_f1_result = komori::rule_f1::Result{};
     g_f1_nodes = 0;
+    g_f1_oracle = 0;
     g_f1_kh_nodes = 0;
     g_recon_overflow = false;
     // 探索そのものの手の数の上限越え（答えを "error" にする）。このあとの組み立ての上限越えは別に扱う
@@ -238,6 +241,7 @@ void Thread::search() {
         g_f1_result = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), upper, *budget, g_f1_nodes, true,
                                              false, g_f1_target >= 0);
         g_f1_kh_nodes = Threads.nodes_searched() - before;
+        g_f1_oracle = g_f1_result.oracle_nodes;
         g_f1_tried = true;
         if (komori::g_move_overflow.load()) {
           // oracle の手の一覧が切り詰められた: F1 の答えは使えない（探索の答えと F2 の手順のまま）
@@ -1404,7 +1408,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
         os << ",\"belowTarget\":\"" << tri(g_f1_result.below) << "\"";
       }
       if (verdict != "mate") {
-        os << ",\"pvNodes\":" << g_f1_nodes;
+        os << ",\"pvNodes\":" << g_f1_nodes << ",\"pvOracle\":" << g_f1_oracle;
       }
     }
     if (extra.list_moves) {
@@ -1443,7 +1447,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
         // F の手数は、小さい手数をすべて退けたときだけ最短。主線は Rust の designated_main_line と同じ選び方
         os << ",\"mateLenMinimal\":" << (f1_mate && g_f1_result.minimal ? "true" : "false")
            << ",\"pvCanonical\":" << (complete && f1_line && g_f1_result.canonical ? "true" : "false")
-           << ",\"pvNodes\":" << g_f1_nodes;
+           << ",\"pvNodes\":" << g_f1_nodes << ",\"pvOracle\":" << g_f1_oracle;
       } else if (post == "MinLength") {
         os << ",\"mateLenMinimal\":"
            << (complete && g_searcher.MinLengthCertified() && !depth_cutoff ? "true" : "false");
@@ -1453,7 +1457,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       }
     } else if (rulef == 1 && g_f1_tried && target_len < 0) {
       // F1 が走って詰みと言えなかった（maxlen の問いなど）: F1 の局面数
-      os << ",\"pvNodes\":" << g_f1_nodes;
+      os << ",\"pvNodes\":" << g_f1_nodes << ",\"pvOracle\":" << g_f1_oracle;
     }
     if (depth_cutoff) {
       os << ",\"depthCutoff\":true";

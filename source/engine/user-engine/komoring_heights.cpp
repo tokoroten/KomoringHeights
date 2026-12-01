@@ -672,6 +672,7 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
   auto result = target ? builder.SolveTarget(n, upper) : builder.Solve(n, upper, len_known);
   pv_search_ = false;
   nodes_out = Threads.nodes_searched() - start;
+  result.oracle_nodes = oracle.Nodes();
   return result;
 }
 

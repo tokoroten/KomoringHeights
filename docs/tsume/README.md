@@ -463,3 +463,29 @@ deep rule B off; 392 solved, 2 unknown).
   KH length = matePly on 356, KH longer on 36, shorter 0; of the 356, PV = record main line on 259 (first difference
   at an attacker move 12, at a defender move 85). bench200 200 rows: length equal 175, KH longer 25, shorter 0; PV
   equal 134 of 175 (attacker 9, defender 32). Every length was certified and every PV rebuilt.
+
+### Near drops first: a pn penalty on distant R / B / L drops (branch `tsume/drop-distance`, 2026-12-02, not adopted)
+
+Owner's idea: at OR nodes, search rook / bishop / lance drops near the king first, so that "far drop, interposition,
+capture" reaches a position a near-drop proof answers by hand superiority. Tried as a compile-time constant: `pn +=
+P × (empty squares between the drop and the king)` in `InitialPnDnPlusOrNode`, P = 1, 2, 4 (raw PnDn,
+`kPnDnUnit` = 2). Measured on the PC by node counts (1 thread, 256 MB, `post=MinLength pv=canonical nodes=5M
+pvnodes=20M`): the 2,403-row set (11 plies or fewer) under rulef 0 / 2, f1-testset-v2 (3,575 rows) under rulef 1, the
+13 issue-15 positions under rulef 0 / 1 / 2, and the rejudge-kh cycle set (148 rows, against win-f1n).
+
+- Node totals moved by -3 % to +7 % depending on band and rulef, with no consistent sign; per-row medians of
+  nodes + pvNodes 0.996 - 1.000. Verdict and certified-length differences: none (the few differences were rows at the
+  edge of the 5 M / 20 M budgets; at 50 M every variant gives the same answer, and every certified rulef=1 length equals
+  Rust's matePly).
+- Cycle set: total nodes +0.02 % (P = 2) to +0.6 % (P = 1, 4); one row (`b200-5e295be0fc152759`) grows by 31 / 40 /
+  53 % with P = 1 / 2 / 4 and crosses the cost cap at P = 1, 2. No penalty wins, so the change was removed.
+- Why superiority rarely helps (measurement build, `-DKOMORI_CAPTURE_STATS`, since removed): at the first lookup of a
+  post-capture position (no promotion), 3 - 7 % are already proven; the near drop is proven but missed 0.3 %, proven
+  later 2 - 3 %, never proven 87 - 98 % (usually not a mate at all). 28 - 38 % of the captures promote and reach a
+  different board. F1's oracle answers 45 % of these questions from its table and 8 % by pure-mate dominance; of the
+  first questions it reads, the near drop had no proof 92 % and only an impure proof (a useless drop removed) 8 %.
+  Prefilling near-drop proofs could reach at most about 3 % of post-capture positions in KH and none in F1.
+
+The record (scripts, answers, the removed patch) is in TSUME's `reports/work/kh-fork-1130/drop-distance/`. Kept from
+this work: test_batch check 25 (issue-15 positions under rulef 1 / 2 / 0) and `pvOracle` (positions F1's oracle read
+itself) in rulef=1 answers.

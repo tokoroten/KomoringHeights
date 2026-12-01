@@ -1,0 +1,14 @@
+# shtsume issue #15 (https://github.com/hkijin/shtsume/issues/15): id, sfen, note
+A1	3+R3nk/8p/7P1/9/9/9/9/9/8B b 16p4l3n4s4gbr 1	misjudged by shtsume (pinned 2a knight; 3c drop)
+A2	3+R3sk/8p/7P1/9/9/9/9/9/8B b rb4g3s4n4l16p 1	correct in shtsume
+B1	3+R3nk/9/5p1G1/9/9/9/8p/9/8L b 16p3l3n4s3g2br 1	misjudged by shtsume
+B2	3+R3bk/9/5p1G1/9/9/9/8p/9/8L b 16p3l4n4s3gbr 1	correct in shtsume
+C1	8k/R8/g5N1b/5R3/6+b2/8L/9/9/9 b 3g4s3n3l18p 1	misjudged by shtsume
+C2	8k/R7b/g4+pN2/1R5+p1/9/4+b3L/9/9/9 b 3g4s3n3l16p 1	correct in shtsume
+D1	9/9/1+B+R6/9/3l+p4/7n1/7S1/5S1p1/7k1 b rb4g2s3n3l16p 1	misjudged by shtsume
+E1	9/9/1+B+R6/9/4+p4/4l2n1/7S1/5S1p1/7k1 b rb4g2s3n3l16p 1	misjudged by shtsume
+D2	9/9/1+B+R6/9/9/7n1/6+pS1/5Slp1/7k1 b rb4g2s3n3l16p 1	correct in shtsume
+P1	8k/9/7Lb/4R4/6+b2/8L/9/9/9 b r4g4s4n2l18p 1	correct in shtsume (other evasion exists)
+P2	4+R2nk/9/7P1/9/9/9/8B/9/9 b rb4g4s3n4l17p 1	correct in shtsume (other evasion exists)
+P3	9/9/1+B+R6/9/3l+p4/7Gp/6pSn/5S3/7k1 b rb3g2s3n3l15p 1	correct in shtsume (other evasion exists)
+X	3+R2b1k/9/4bpNG1/9/9/8p/9/9/8L b r3g4s3n3l16p 1	misjudged by shtsume (chained useless drops)

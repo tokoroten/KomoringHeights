@@ -607,6 +607,8 @@ struct Result {
   /// SolveTarget だけ: (a) 目標の手数 L 以内に詰むか、(b) L - 2 手以内に詰むか（kNo なら L が最短の証明）
   Tri within{Tri::kUnknown};
   Tri below{Tri::kUnknown};
+  /// oracle が自分で読んだ局面の数（表と近道で答えた問いは数えない。pvOracle）
+  std::uint64_t oracle_nodes{0};
 };
 
 /// 規約 F の詰み手数と主線（Rust `construct.rs` の組み立てと `exact.rs` の `designated_main_line`）
