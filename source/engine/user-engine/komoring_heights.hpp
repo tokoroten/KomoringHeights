@@ -8,6 +8,7 @@
 
 #include "engine_option.hpp"
 #include "expansion_stack.hpp"
+#include "futile_classical.hpp"
 #include "pv_list.hpp"
 #include "score.hpp"
 #include "search_monitor.hpp"
@@ -109,6 +110,28 @@ class KomoringHeights {
    * @return 探索結果
    */
   SearchResult SearchImpl(Node& n, PnDn thpn, PnDn thdn, MateLen len, std::uint32_t& inc_flag);
+
+  /**
+   * @brief `n` が `len` 手以下で詰むかを、置換表の上で有界に探索する（`ApplyClassicalFutility()` の近道）
+   * @param n 現局面
+   * @param len 詰み手数の上限
+   * @return 探索結果（探索局面数の上限に達したら Final でない結果）
+   */
+  SearchResult ProveWithin(Node& n, MateLen len);
+
+  /**
+   * @brief `FutileInterposition=Classical` の後処理。F1 + F2 での詰み手数と詰み手順を求め、`best_moves_` を置き換える。
+   * @param n 現局面（根）
+   * @pre `n` は F2 で `best_moves_.size()` 手以下の詰み。メインスレッドから呼び出すこと
+   *
+   * 予算（`NodesLimit` と時間制限の残り）が足りず手数が決まらなければ、`best_moves_` は AllDrops の答えのまま。
+   */
+  void ApplyClassicalFutility(Node& n);
+
+  /// 置換表ファイルに書く無駄合の扱いの印（Classical は置換表の上では AllDrops と同じ）
+  std::uint64_t TableRuleTag() const {
+    return option_.futile_interposition == FutileInterposition::kNone ? 0 : 1;
+  }
 
   /**
    * @brief 現時点の探索結果から詰め手順を取得する

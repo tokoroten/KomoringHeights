@@ -5,6 +5,8 @@
 #define KOMORI_FUTILE_INTERPOSITION_HPP_
 
 #include <atomic>
+#include <cstddef>
+#include <unordered_map>
 
 #include "../../position.h"
 
@@ -17,6 +19,16 @@ namespace komori {
 inline std::atomic<bool> g_exclude_futile_drops{false};
 
 /**
+ * @brief 「無駄合だけで詰んでいるか」の判定を局面ごとに覚えるかどうか（`FutileInterposition=Classical` で使う）。
+ *
+ * 判定は局面（盤面と両者の持ち駒）だけで決まるので、`Position::key()` で覚えてよい。覚えはスレッドごとで、探索ごとに
+ * `ClearFutileMemo()` で空にする。エントリ数が `g_futile_memo_cap` に達したら空にして続ける（答えは変わらない）。
+ */
+inline std::atomic<bool> g_futile_memo{false};
+/// 覚えのエントリ数の上限
+inline std::atomic<std::size_t> g_futile_memo_cap{std::size_t{1} << 20};
+
+/**
  * @brief 無駄合の判定。
  *
  * 玉方の局面 D（王手されている）について、次のように定める。
@@ -24,8 +36,9 @@ inline std::atomic<bool> g_exclude_futile_drops{false};
  * - 王手している駒がただ1つの飛び駒 S で、S と玉の間に空き升があるとき、D は「合駒可能」とする。
  * - D が合駒可能で、D の合法手がすべて S と玉の間への打つ手（合駒）のとき、D は判定の対象とする。
  *   玉が逃げる手、王手している駒を取る手、移動合が1つでもあれば対象としない。
- * - 合駒 r（升 Q への打つ手）が無駄合であるとは、S が Q の駒を取る手（不成、成の順に試す。合法かつ王手になる
- *   ものに限る）があり、取ったあとの局面 E が「無駄合だけで詰んでいる」ことである。
+ * - 合駒 r（升 Q への打つ手）が無駄合であるとは、S が Q の駒を取る手（不成、成の順に試す。指し手生成器
+ *   `MoveList<LEGAL_ALL>` が生成する合法手で、王手になるものに限る。成れる升か、行き所のない駒の成りの強制かは
+ *   生成器が決める）があり、取ったあとの局面 E が「無駄合だけで詰んでいる」ことである。
  * - 玉方の局面 E が「無駄合だけで詰んでいる」とは、E に合法手がないか、E が判定の対象で E の合法手がすべて無駄合で
  *   あることである。
  *
@@ -56,6 +69,18 @@ inline Square InterposableChecker(const Position& pos) {
 }
 
 inline bool IsFutileMated(Position& pos, int depth);
+inline bool IsFutileMatedImpl(Position& pos, int depth);
+
+/// `IsFutileMated()` の覚え（スレッドごと）
+inline std::unordered_map<Key, bool>& FutileMemo() {
+  static thread_local std::unordered_map<Key, bool> memo;
+  return memo;
+}
+
+/// `IsFutileMated()` の覚えを空にする
+inline void ClearFutileMemo() {
+  FutileMemo().clear();
+}
 
 /**
  * @brief 合駒 `drop` が無駄合かどうかを判定する。
@@ -75,26 +100,27 @@ inline bool IsFutileDrop(Position& pos, Square checker_sq, Move drop, int depth)
   StateInfo si_drop;
   pos.do_move(drop, si_drop);
   bool futile = false;
+  // 取る手は生成器の合法手から選ぶ。手を組み立てると、成れない升での成や、行き所のない駒の不成を
+  // pseudo_legal_s / legal が通してしまう（どちらも生成器の手を前提にしている）
+  const MoveList<LEGAL_ALL> replies(pos);
   for (const bool promote : {false, true}) {
-    const Piece pc = pos.piece_on(checker_sq);
-    if (promote && !(type_of(pc) < GOLD && type_of(pc) != KING)) {
-      continue;
-    }
-    // 成れるのは移動元か移動先が敵陣のときだけ。pseudo_legal_s / legal はこれを確かめない（生成器の手が前提のため）
-    if (promote && !canPromote(pos.side_to_move(), checker_sq, to)) {
-      continue;
-    }
-    const Move capture = promote ? make_move_promote(checker_sq, to, pc) : make_move(checker_sq, to, pc);
-    if (!pos.pseudo_legal_s<true>(capture) || !pos.legal(capture) || !pos.gives_check(capture)) {
-      continue;
-    }
+    for (const auto& m : replies) {
+      const Move capture = m.move;
+      if (is_drop(capture) || from_sq(capture) != checker_sq || to_sq(capture) != to ||
+          is_promote(capture) != promote || !pos.gives_check(capture)) {
+        continue;
+      }
 
-    StateInfo si_capture;
-    pos.do_move(capture, si_capture);
-    const bool mated = IsFutileMated(pos, depth + 1);
-    pos.undo_move(capture);
-    if (mated) {
-      futile = true;
+      StateInfo si_capture;
+      pos.do_move(capture, si_capture);
+      const bool mated = IsFutileMated(pos, depth + 1);
+      pos.undo_move(capture);
+      if (mated) {
+        futile = true;
+        break;
+      }
+    }
+    if (futile) {
       break;
     }
   }
@@ -107,8 +133,28 @@ inline bool IsFutileDrop(Position& pos, Square checker_sq, Move drop, int depth)
  * @param pos   玉方の局面（王手されている）
  * @param depth 再帰の深さ
  * @return 合法手がないか、合法手がすべて無駄合なら true
+ *
+ * `g_futile_memo` が true なら、局面ごとの覚えを使う。
  */
 inline bool IsFutileMated(Position& pos, int depth) {
+  if (!g_futile_memo.load(std::memory_order_relaxed)) {
+    return IsFutileMatedImpl(pos, depth);
+  }
+  auto& memo = FutileMemo();
+  const Key key = pos.key();
+  if (const auto it = memo.find(key); it != memo.end()) {
+    return it->second;
+  }
+  const bool mated = IsFutileMatedImpl(pos, depth);
+  if (memo.size() >= g_futile_memo_cap.load(std::memory_order_relaxed)) {
+    memo.clear();
+  }
+  memo.emplace(key, mated);
+  return mated;
+}
+
+/// `IsFutileMated()` の本体
+inline bool IsFutileMatedImpl(Position& pos, int depth) {
   const MoveList<LEGAL_ALL> moves(pos);
   if (moves.size() == 0) {
     return pos.in_check();

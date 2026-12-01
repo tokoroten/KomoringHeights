@@ -27,6 +27,8 @@ enum class ScoreCalculationMethod {
 enum class FutileInterposition {
   kNone,      ///< 無駄合を判定しない
   kAllDrops,  ///< 応手がすべて王手の線上への合駒（打つ手）のとき、無駄合を応手から除く
+  /// AllDrops に加えて、ほかの応手もある局面の無駄合（合駒しても手数が延びない合駒）を除いて詰み手数と手順を決め直す
+  kClassical,
 };
 
 /**
@@ -112,6 +114,7 @@ inline const DefaultOrderedMap<std::string, FutileInterposition> futile_interpos
     {
         {"None", FutileInterposition::kNone},
         {"AllDrops", FutileInterposition::kAllDrops},
+        {"Classical", FutileInterposition::kClassical},
     },
 };
 

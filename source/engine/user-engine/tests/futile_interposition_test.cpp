@@ -10,7 +10,11 @@
 namespace {
 class FutileInterpositionTest : public ::testing::Test {
  protected:
-  void TearDown() override { komori::g_exclude_futile_drops = false; }
+  void TearDown() override {
+    komori::g_exclude_futile_drops = false;
+    komori::g_futile_memo = false;
+    komori::futile::ClearFutileMemo();
+  }
 
   /// `sfen` の玉方の局面で、無駄合を除く／除かないときの MovePicker の手の数を返す
   static std::pair<std::size_t, std::size_t> CountReplies(const std::string& sfen) {
@@ -174,4 +178,21 @@ TEST_F(FutileInterpositionTest, DependsOnInterposedPiece2) {
   EXPECT_FALSE(has(make_move_drop(PAWN, SQ_17, WHITE)));
   EXPECT_TRUE(has(make_move_drop(KNIGHT, SQ_17, WHITE)));
   EXPECT_TRUE(has(make_move_drop(PAWN, SQ_18, WHITE)));
+}
+
+TEST_F(FutileInterpositionTest, MemoGivesTheSameAnswers) {
+  // 局面ごとの覚え（Classical で使う）は答えを変えない。同じ局面を2回問うと、2回目は覚えから答える。
+  const std::vector<std::string> sfens = {
+      "9/9/5B1G1/8p/6R1k/9/6G2/9/9 w g 1", "9/9/9/9/9/8R/9/9/6G1k w gn 1", "9/9/9/9/9/9/6BR1/5K3/7kL w r 1",
+      "7kS/5G3/7RS/5B3/9/9/9/9/9 w r 1",  "9/9/9/9/9/8R/9/9/6K1k w np 1",
+  };
+  for (const auto& sfen : sfens) {
+    komori::g_futile_memo = false;
+    const bool plain = IsFutileMated(sfen);
+    komori::g_futile_memo = true;
+    komori::futile::ClearFutileMemo();
+    EXPECT_EQ(IsFutileMated(sfen), plain) << sfen;
+    EXPECT_EQ(IsFutileMated(sfen), plain) << sfen;
+    EXPECT_FALSE(komori::futile::FutileMemo().empty());
+  }
 }

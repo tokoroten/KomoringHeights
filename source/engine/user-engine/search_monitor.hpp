@@ -65,6 +65,23 @@ class SearchMonitor {
     print_alarm_.Start(pv_interval);
     stop_check_.Start(100);
     stop_.store(false, std::memory_order_release);
+    exact_move_limit_ = false;
+  }
+
+  /// 探索局面数の上限
+  std::uint64_t MoveLimit() const { return move_limit_; }
+
+  /**
+   * @brief 探索局面数の上限を張り直し、止まっていた印を消す。
+   * @param move_limit 探索局面数の上限
+   * @param exact      true なら、`ShouldStop()` のたびに探索局面数を確かめる（既定では一定時間ごと）
+   *
+   * `FutileInterposition=Classical` の後処理で、小さな予算の有界探索を繰り返すときに使う。
+   */
+  void SetMoveLimit(std::uint64_t move_limit, bool exact) {
+    move_limit_ = move_limit;
+    exact_move_limit_ = exact;
+    stop_.store(false, std::memory_order_release);
   }
 
   /**
@@ -135,6 +152,9 @@ class SearchMonitor {
     } else if (stop) {
       // tick 状態に関係なく stop_ なら終了。
       return true;
+    } else if (exact_move_limit_ && (MoveCount() >= move_limit_ || Threads.stop)) {
+      stop_.store(true, std::memory_order_release);
+      return true;
     } else if (!stop_check_.Tick()) {
       return false;
     }
@@ -169,6 +189,7 @@ class SearchMonitor {
   std::size_t hist_idx_;  ///< `tp_hist_` と `mc_hist_` の現在の添字
 
   std::uint64_t move_limit_;               ///< 探索局面数の上限
+  bool exact_move_limit_{false};           ///< 探索局面数の上限を `ShouldStop()` のたびに確かめるか
   TimePoint time_limit_;                   ///< 探索の時間制限[ms]
   std::uint64_t hashfull_check_interval_;  ///< 置換表使用率をチェックする周期[探索局面数]
   std::uint32_t hashfull_check_skip_;      ///< next_hashfull_check_ のチェックをスキップする回数

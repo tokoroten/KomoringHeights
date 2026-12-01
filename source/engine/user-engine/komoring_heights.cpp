@@ -1,5 +1,8 @@
 ﻿#include "komoring_heights.hpp"
 
+#include <algorithm>
+#include <chrono>
+
 #include "../../usi.h"
 #include "futile_interposition.hpp"
 #include "mate_len.hpp"
@@ -121,7 +124,12 @@ std::pair<Move, MateLen> LookUpMaxDisprovenAndNode(tt::TranspositionTable& tt, N
 
 void KomoringHeights::Init(const EngineOption& option, std::uint32_t num_threads) {
   option_ = option;
-  const bool exclude_futile_drops = option_.futile_interposition == FutileInterposition::kAllDrops;
+  const bool exclude_futile_drops = option_.futile_interposition != FutileInterposition::kNone;
+  const bool classical = option_.futile_interposition == FutileInterposition::kClassical;
+  g_futile_memo.store(classical);
+  // 「無駄合だけで詰んでいるか」の覚え: USI_Hash の 1/16（1 エントリ約 48 バイト）
+  g_futile_memo_cap.store(std::max<std::size_t>(
+      static_cast<std::size_t>((std::max<std::uint64_t>(option_.hash_mb, 16) << 20) / 16 / 48), std::size_t{1} << 20));
   const bool futile_changed = g_exclude_futile_drops.exchange(exclude_futile_drops) != exclude_futile_drops;
   tt_.Resize(option_.hash_mb);
   if (futile_changed) {
@@ -137,7 +145,7 @@ void KomoringHeights::Init(const EngineOption& option, std::uint32_t num_threads
     std::ifstream ifs(tt_read_path, std::ios::binary);
     if (ifs) {
       sync_cout << "info string load_path: " << tt_read_path << sync_endl;
-      if (!tt_.Load(ifs, static_cast<std::uint64_t>(option_.futile_interposition))) {
+      if (!tt_.Load(ifs, TableRuleTag())) {
         // 印の無い古い形式か、無駄合の扱いが違う表は使わない（手数の上限のところで結果が誤りになりうる）
         sync_cout << "info string error: ignored " << tt_read_path
                   << " (old format or saved with another FutileInterposition)" << sync_endl;
@@ -170,7 +178,17 @@ NodeState KomoringHeights::Search(const Position& n, bool is_root_or_node) {
   auto& nn = const_cast<Position&>(n);
   Node node{nn, is_root_or_node};
 
+  futile::ClearFutileMemo();
   auto [state, len] = SearchMainLoop(node);
+
+  if (tl_thread_id == 0 && state == NodeState::kProven &&
+      option_.futile_interposition == FutileInterposition::kClassical) {
+    if (Threads.size() == 1) {
+      ApplyClassicalFutility(node);
+    } else {
+      sync_cout << "info string FutileInterposition=Classical needs Threads=1; the answer is AllDrops'" << sync_endl;
+    }
+  }
 
 #if defined(USE_TT_SAVE_AND_LOAD)
   const auto tt_write_path = option_.tt_write_path;
@@ -178,7 +196,7 @@ NodeState KomoringHeights::Search(const Position& n, bool is_root_or_node) {
     std::ofstream ofs(tt_write_path, std::ios::binary);
     if (ofs) {
       sync_cout << "info string save_path: " << tt_write_path << sync_endl;
-      tt_.Save(ofs, static_cast<std::uint64_t>(option_.futile_interposition));
+      tt_.Save(ofs, TableRuleTag());
     }
   }
 #endif  // defined(USE_TT_SAVE_AND_LOAD)
@@ -462,6 +480,101 @@ SearchResult KomoringHeights::SearchImpl(Node& n, PnDn thpn, PnDn thdn, MateLen 
   /// `inc_flag` の値は探索前より小さくなっているはず
   inc_flag = std::min(inc_flag, orig_inc_flag);
   return curr_result;
+}
+
+SearchResult KomoringHeights::ProveWithin(Node& n, MateLen len) {
+  expansion_list_[tl_thread_id].Emplace(tt_, n, len, true, BitSet64::Full(), 1);
+  std::uint32_t inc_flag = 0;
+  const auto result = SearchImpl(n, kInfinitePnDn, kInfinitePnDn, len, inc_flag);
+  expansion_list_[tl_thread_id].Pop();
+  return result;
+}
+
+namespace {
+/// Classical の近道で有界探索を使う最小の手数（これより小さい問いは oracle が自分で調べる方が速い）
+constexpr int kClassicalShortcutMinBound = 7;
+/// 近道 1 回の探索局面数の上限（詰みが早く見つからなければ近道はあきらめる。答えは変わらない）
+constexpr std::uint64_t kClassicalShortcutNodes = 1000;
+/// 詰み手順の組み立てで作る節の数の上限（超えたら、USI の順の貪欲な手順にする）
+constexpr std::size_t kClassicalGraphCap = 200000;
+
+/// Classical の oracle の表の上限を USI_Hash[MB] から決める。局面の表に 1/8（最低 2^22 エントリ、約 200 MB）、
+/// 手の一覧に 1/16（最低 2^18 エントリ、約 40 MB）。「無駄合だけで詰んでいるか」の覚え（1/16、最低 2^20 エントリ、
+/// 約 50 MB）と詰み手順の組み立て（約 40 MB）を合わせて、追加のメモリは max(USI_Hash / 4, 約 290 MB) と約 40 MB を
+/// 超えない（予算によらない）。最低の大きさは、表が小さすぎると消しては作り直すことになり、手数 11 の例で後処理の
+/// 局面数が 2 倍を超えたため
+futile_classical::OracleCaps ClassicalCaps(std::uint64_t hash_mb) {
+  const std::uint64_t bytes = std::max<std::uint64_t>(hash_mb, 16) << 20;
+  futile_classical::OracleCaps caps;
+  caps.table = std::max<std::size_t>(static_cast<std::size_t>(bytes / 8 / 48), std::size_t{1} << 22);
+  caps.moves = std::max<std::size_t>(static_cast<std::size_t>(bytes / 16 / 160), std::size_t{1} << 18);
+  return caps;
+}
+}  // namespace
+
+void KomoringHeights::ApplyClassicalFutility(Node& n) {
+  using futile_classical::Tri;
+  const int upper = static_cast<int>(best_moves_.size());
+  const auto start_nodes = monitor_.MoveCount();
+  const auto start_time = std::chrono::steady_clock::now();
+  const auto limit = monitor_.MoveLimit();
+  monitor_.SetMoveLimit(limit, true);
+  pv_search_ = true;
+
+  futile_classical::Oracle oracle{
+      0,
+      // 近道: 置換表、または小さな予算の有界探索（F2）。F2 で bound 手以内に詰めば F1 + F2 でも詰む。
+      // F2 で詰まないことは F1 + F2 で詰まないことを意味しないので、yes だけを使う
+      [this, limit](Node& x, int bound) {
+        const MateLen len{static_cast<std::uint32_t>(bound)};
+        const auto query = tt_.BuildQuery(x);
+        const auto [disproven_len, proven_len] = query.FinalRange();
+        if (proven_len <= len) {
+          return Tri::kYes;
+        }
+        if (bound < kClassicalShortcutMinBound || len <= disproven_len) {
+          return Tri::kUnknown;
+        }
+        monitor_.SetMoveLimit(std::min(limit, monitor_.MoveCount() + kClassicalShortcutNodes), true);
+        const auto r = ProveWithin(x, len);
+        monitor_.SetMoveLimit(limit, true);
+        return r.IsFinal() && r.Pn() == 0 ? Tri::kYes : Tri::kUnknown;
+      },
+      [this]() { return monitor_.ShouldStop(); },
+      // 手を試す順の手がかり: 置換表にある F2 の結果（詰まない手数、詰む手数）。順だけが変わり、答えは変わらない
+      [this](Node& x, Move m) {
+        const auto query = tt_.BuildChildQuery(x, m);
+        const auto [disproven_len, proven_len] = query.FinalRange();
+        const auto clip = [](std::uint32_t v) {
+          return static_cast<int>(std::min<std::uint32_t>(v, static_cast<std::uint32_t>(kDepthMax) + 1));
+        };
+        const int d = disproven_len == kMinus1MateLen ? -1 : clip(disproven_len.Len());
+        const int p = clip(proven_len.Len());
+        return std::make_pair(d, p);
+      },
+      true,
+      ClassicalCaps(option_.hash_mb)};
+  futile_classical::MainLine builder{oracle, kClassicalGraphCap};
+  const auto result = builder.Solve(n, upper);
+  pv_search_ = false;
+  monitor_.SetMoveLimit(limit, false);
+
+  const auto nodes = monitor_.MoveCount() - start_nodes;
+  const auto time_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_time).count();
+  const bool settled = result.status == Tri::kYes && result.minimal && !result.pv.empty();
+  if (settled) {
+    best_moves_ = result.pv;
+    const auto final_result = SearchResult::MakeFinal<true>(
+        n.OrHand(), MateLen{static_cast<std::uint32_t>(std::max(result.len - 1, 0))}, 1);
+    pv_list_.Update(best_moves_[0], final_result, 0, best_moves_);
+  }
+  // 後処理の結果（ベンチマークはこの行から後処理の局面数と時間を読む）
+  sync_cout << "info string classical " << (settled ? "mate " : "unsettled ") << (settled ? result.len : upper)
+            << " alldrops " << upper << " nodes " << nodes << " time " << time_ms << sync_endl;
+  if (settled && !option_.silent) {
+    Print(n);
+  }
 }
 
 std::vector<Move> KomoringHeights::GetMatePath(Node& n, MateLen len, bool exact) {
