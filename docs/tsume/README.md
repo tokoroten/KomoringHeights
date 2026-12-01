@@ -489,3 +489,22 @@ pvnodes=20M`): the 2,403-row set (11 plies or fewer) under rulef 0 / 2, f1-tests
 The record (scripts, answers, the removed patch) is in TSUME's `reports/work/kh-fork-1130/drop-distance/`. Kept from
 this work: test_batch check 25 (issue-15 positions under rulef 1 / 2 / 0) and `pvOracle` (positions F1's oracle read
 itself) in rulef=1 answers.
+
+### rulef=1 bounded questions on a position with no mate at all (branch `tsume/f1-nomate`, 2026-12-02)
+
+A maxlen / targetLen question under rulef=1 runs F1 even when the F2 search found no mate within the bound (F1
+removes useless interpositions, so F2's "not within L" is no bound for F1). F1's oracle then had to refute the whole
+tree up to L itself: on cycle-set row t3-0003c9e4 after `2f2e` (no mate: rulef=0 nomate in 24,336 nodes), `maxlen 40`
+used the whole 20 M F1 budget and answered `unknown`, and a `multipv=all maxlen=41` listing at the row's root left its
+4 non-mating checks `unknown` (87 s).
+
+Fix: when the F2 search did not prove the root and the bound is at least 17 (`kF1RootNomateMinBound`), RuleF1Solve
+first searches the root under F2 without a length bound for at most 200,000 nodes (`kF1RootNomateNodes`). A no-mate
+that is not a repetition (or one already in the table) answers status / within / below = no, i.e. `notWithin`: rule F
+changes only lengths, never whether a mate exists, and F2 only prunes defender drops, so an F2 no-mate is a real
+no-mate. The example now answers `notWithin` with 1,609 F1-phase nodes; the listing refutes all 4 checks. Below 17
+plies F1 refutes by itself more cheaply: trying the shortcut on every bounded question (the region's MultiPV listings,
+maxlen 11 or less) doubled their nodes on the cycle set (regionCorrect 0.51 M -> 1.16 M per row), because checks that
+mate beyond L spend the whole 200,000. test_batch check 26 keeps the example; the cycle set (current driver) is
+unchanged row by row (PASS 128, identical questions and nodes), the f1-testset-v2 gate is unchanged (its questions
+have no bound).

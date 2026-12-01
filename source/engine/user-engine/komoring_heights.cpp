@@ -566,6 +566,16 @@ constexpr std::uint64_t kF1ShortcutNodes = 1000;
 /// 主線の正しい手 C(n) を集めるとき、王手のあとの局面が F2 で「そもそも詰まない」かを KomoringHeights で確かめる
 /// 1 回のノード数の上限
 constexpr std::uint64_t kF1NomateNodes = 2000;
+/// 有界の問い（maxlen / targetLen）で F2 の探索が根を詰ませなかったとき、F1 の前に根が F2 で手数によらず詰まないかを
+/// 確かめるノード数の上限。F2 の有界の不詰（L 手以内に詰まない）は F1 には使えない（F1 は無駄合を除くので手数が
+/// 短くなりうる）が、手数によらない不詰は使える（規約 F は詰むかどうかを変えない）。これが無いと F1 は L 手までの
+/// 木を全部読んで退けるしかなく、L = 40 の不詰の王手 1 つで 2,000 万ノードを使い切って unknown になっていた
+/// （t3-0003c9e4 の 2f2e: F2 の不詰は 2.4 万ノード）
+constexpr std::uint64_t kF1RootNomateNodes = 200000;
+/// 上の近道を試す最小の手数。小さい手数では F1 が自分で退ける方が安い（サイクルセットで、近道をすべての有界の問いで
+/// 試すと、region の maxlen 11 以下の MultiPV の一覧が 1 行あたり 2.3 倍のノードになった: L 手より長く詰む王手で
+/// 近道が予算を使い切るため）。出題する手数（15 手まで）より上、規約 B の深さの上限（41）より下
+constexpr int kF1RootNomateMinBound = 17;
 /// MainLine が組み立てる節の数の上限（超えたら、USI の順の貪欲な手順にする）
 constexpr std::size_t kF1GraphCap = 200000;
 }  // namespace
@@ -589,7 +599,8 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
                                              std::uint64_t& nodes_out,
                                              bool f1,
                                              bool len_known,
-                                             bool target) {
+                                             bool target,
+                                             bool nomate_first) {
   auto& nn = const_cast<Position&>(root);
   Node n{nn, is_root_or_node};
   // ノード数は KomoringHeights と同じ数え方（局面を進めた回数。oracle の局面も、近道の探索も、F2 の判定も入る）
@@ -599,6 +610,25 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
                          : start + extra_nodes;
   monitor_.SetMoveLimit(limit);
   pv_search_ = true;
+  if (f1 && nomate_first && upper >= kF1RootNomateMinBound) {
+    // 根が F2 で手数によらず詰まない（千日手による不詰は経路に依るので使わない）なら、F1 + F2 でもどの手数でも詰まない
+    bool nomate = tt_.BuildQuery(n).FinalRange().first >= kDepthMaxMateLen;
+    if (!nomate) {
+      monitor_.SetMoveLimit(std::min(limit, start + kF1RootNomateNodes));
+      const auto r = ProveWithin(n, kDepthMaxMateLen);
+      monitor_.SetMoveLimit(limit);
+      nomate = r.IsFinal() && r.Dn() == 0 && r.GetNodeState() == NodeState::kDisproven;
+    }
+    if (nomate) {
+      pv_search_ = false;
+      nodes_out = Threads.nodes_searched() - start;
+      rule_f1::Result out;
+      out.status = rule_f1::Tri::kNo;
+      out.within = rule_f1::Tri::kNo;
+      out.below = rule_f1::Tri::kNo;
+      return out;
+    }
+  }
   rule_f1::Oracle oracle{
       0,
       // 近道: 置換表、または KomoringHeights の有界探索。

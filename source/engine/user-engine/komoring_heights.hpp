@@ -93,6 +93,8 @@ class KomoringHeights {
    * @param nodes_out 使ったノード数（KomoringHeights の数え方）
    * @param f1 規約 F の F1 を使うか（false: pv=canonical の主線を、MovePicker の応手のまま rulef=0 / 2 で作る）
    * @param len_known upper が最短の手数と分かっている（手数を探さず、主線だけ作る）
+   * @param nomate_first f1 のとき、先に根が F2 で手数によらず詰まないかを小さな予算で確かめる（F2 の探索が根を詰ませ
+   * なかった有界の問い。詰まなければ status / within / below を kNo にして返す）
    */
   rule_f1::Result RuleF1Solve(const Position& n,
                               bool is_root_or_node,
@@ -101,7 +103,8 @@ class KomoringHeights {
                               std::uint64_t& nodes_out,
                               bool f1 = true,
                               bool len_known = false,
-                              bool target = false);
+                              bool target = false,
+                              bool nomate_first = false);
 
   /**
    * @brief TSUME fork: Search() の答えの証明書（不詰なら nm2、詰みなら m1）を作る。

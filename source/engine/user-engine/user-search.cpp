@@ -238,8 +238,9 @@ void Thread::search() {
       const auto budget = phase_budget(g_f1_budget);
       if (upper >= 0 && budget) {
         const auto before = Threads.nodes_searched();
+        // F2 の探索が根を詰ませなかった（有界の不詰、予算切れ）: 先に手数によらない不詰を確かめる
         g_f1_result = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), upper, *budget, g_f1_nodes, true,
-                                             false, g_f1_target >= 0);
+                                             false, g_f1_target >= 0, result != komori::NodeState::kProven);
         g_f1_kh_nodes = Threads.nodes_searched() - before;
         g_f1_oracle = g_f1_result.oracle_nodes;
         g_f1_tried = true;

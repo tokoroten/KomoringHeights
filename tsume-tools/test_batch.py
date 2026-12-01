@@ -73,6 +73,8 @@ only them.
      drops, a pinned knight): rulef=1 mates in 1, P1 - P3 (the king has another evasion) in 3 with TSUME's Rust first
      moves; rulef=2 and rulef=0 keep their lengths (P1 7, P2 5, P3 9 under F2; 5 - 13 plies without rule F); every
      length minimal.
+ 26. A bounded rulef=1 question (maxlen, targetLen, a MultiPV listing) on a position with no mate at all is refuted
+     at once (F2's unbounded no-mate settles it before F1 reads the bounded tree).
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -160,6 +162,27 @@ def issue15_check(binary, hash_mb):
                 probs.append((rulef, r['id'], r['verdict'], r.get('mateLen'), r.get('pv', [])[:1]))
     ok = not probs
     print(f'25. shtsume issue #15 under rule F: {len(rows)} positions x 3 rules, problems {probs[:4]}',
+          'ok' if ok else 'FAIL')
+    return int(not ok)
+
+
+def f1_nomate_check(binary, hash_mb):
+    """Check 26: a bounded rulef=1 question on a position with no mate at all is refuted (rule F never makes a mate)."""
+    s = '3+R5/9/4ppp2/3p5/6k2/3P3R1/3S1PPP1/9/9 b SNP2b4g2s3n4l9p 1'  # cycle-set row t3-0003c9e4
+    args = 'nodes=20000000 pvnodes=2000000 rulef=1'
+    qs = [{'id': 'maxlen', 'sfen': s, 'moves': ['2f2e'], 'maxlen': 40},
+          {'id': 'target', 'sfen': s, 'moves': ['2f2e'], 'targetLen': 40},
+          {'id': 'multipv', 'sfen': s, 'multipv': 'all', 'maxlen': 41}]
+    probs = []
+    for a in run_batch(binary, [json.dumps(q) for q in qs], hash_mb, args):
+        if a['id'] == 'multipv':
+            refuted = sorted(e['move'] for e in a.get('notWithin', []))
+            if refuted != ['2f2e', 'S*2d', 'S*4d', 'S*4f'] or a.get('unknown'):
+                probs.append(('multipv', refuted, a.get('unknown')))
+        elif a['verdict'] != 'notWithin' or a.get('pvNodes', 0) > 300000:
+            probs.append((a['id'], a['verdict'], a.get('pvNodes')))
+    ok = not probs
+    print(f'26. bounded rulef=1 questions on a no-mate position: {len(qs)} questions, problems {probs}',
           'ok' if ok else 'FAIL')
     return int(not ok)
 
@@ -794,6 +817,7 @@ def main():
     fails += not ok
     # 25. shtsume issue #15 positions under rule F
     fails += issue15_check(binary, hash_mb)
+    fails += f1_nomate_check(binary, hash_mb)
     fails += review_checks(binary, hash_mb)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)
