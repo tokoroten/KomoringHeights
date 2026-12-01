@@ -253,15 +253,19 @@ void Thread::search() {
 //
 // Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
 // line "end". Each question is searched with 1 thread (threads=N: one shared table, rulef 0 / 2 only), an exact node
-// limit, and a cleared transposition table, so the answer depends only on the question (and the hash size). An unknown
-// batch argument is an error.
+// limit, and a cleared transposition table, so the answer depends only on the question (and the hash size). A question
+// with "keepTable": true keeps the table the previous questions of the batch left (the table is still cleared when the
+// rules (rule F2, ufz) differ from those that filled it): its answer then depends on the questions since the last one
+// without "keepTable" (TSUME's driver sends it on every question of a row but the first). An unknown batch argument
+// is an error.
 //
 // Input fields : "id" (any JSON value, echoed), "sfen" + optional "moves" (array of USI moves), optional "nodes"
 //                (the question's budget, 0 = unlimited: the search, the shortening (post) and the reconstruction of
 //                rule F's length and main line (rulef=1) or of the canonical line (pv=canonical) each get it), optional
 //                "rulef" (0; 2: rule F2, futile interpositions are no replies; 1: rule F classical = F1 + F2, lengths and
 //                main line from rule_f1.hpp after the F2 search, threads=1), "ufz", "multipv", "maxlen", "pv",
-//                "listMoves" (override the batch arguments; listMoves: "rootMoves", the root's moves in USI order).
+//                "listMoves" (override the batch arguments; listMoves: "rootMoves", the root's moves in USI order),
+//                "keepTable" (true: do not clear the table before this question; MultiPV children share it too).
 // Output fields: "id", "verdict" ("mate" | "nomate" | "notWithin" (maxlen) | "unknown" | "error"), "state" (root
 //                NodeState), "nodes", "rootOr", "pv" and "pvComplete" (mate only; the PV is replayed from the root and is
 //                complete when every move is legal and it ends in mate, under rule F2 when rulef != 0), "mateLen" (mate
@@ -494,6 +498,8 @@ std::optional<std::string> BatchSetPosition(Position& pos,
 struct BatchExtra {
   std::int64_t maxlen{-1};
   bool list_moves{false};
+  /// 前の問いの置換表を消さずに使う（"keepTable": true。TSUME の driver が 1 行の 2 問目から送る）
+  bool keep_table{false};
   bool canonical{false};
   bool ufz_allow{false};
   std::uint64_t multipv{0};
@@ -539,6 +545,9 @@ std::optional<std::string> BatchParse(const std::string& line,
   }
   if (obj.count("listMoves")) {
     extra.list_moves = (obj["listMoves"] == "true" || obj["listMoves"] == "1");
+  }
+  if (obj.count("keepTable")) {
+    extra.keep_table = (obj["keepTable"] == "true" || obj["keepTable"] == "1");
   }
   if (obj.count("pv")) {
     const auto& raw = obj["pv"];
@@ -617,12 +626,14 @@ struct MpvChild {
   std::uint64_t total_nodes{0};
 };
 
-/// 局面 pos（子の局面、AND の根）を、表を消して nodes の予算で探索する
-MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes) {
+/// 局面 pos（子の局面、AND の根）を、表を消して（keep_table なら前の表のまま）nodes の予算で探索する
+MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes, bool keep_table) {
   MpvChild out;
   g_option.nodes_limit = nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes;
   g_searcher.SetOption(g_option);
-  g_searcher.Clear();
+  if (!keep_table) {
+    g_searcher.Clear();
+  }
   komori::tt::g_gc_count_regular.store(0);
   komori::tt::g_tt_full_evictions.store(0);
   komori::tt::g_gc_count_repetition.store(0);
@@ -688,7 +699,8 @@ std::string RunMultiPv(Position& pos,
                        int rulef,
                        bool ufz_allow,
                        const std::string& post,
-                       std::int64_t maxlen) {
+                       std::int64_t maxlen,
+                       bool keep_table) {
   const auto t0 = std::chrono::steady_clock::now();
   const bool root_or = IsPosOrNode(pos);
   const std::string root_sfen = pos.sfen();
@@ -755,7 +767,7 @@ std::string RunMultiPv(Position& pos,
       continue;
     }
     const Move check = check_moves[i].second;
-    auto child = SearchMpvChild(pos, states, nodes);
+    auto child = SearchMpvChild(pos, states, nodes, keep_table);
     used += child.total_nodes;
     if (child.overflow) {
       errors.emplace_back(checks[i],
@@ -1133,7 +1145,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     komori::g_rule_f_memo_cap.store(std::max<std::size_t>(
         static_cast<std::size_t>((std::max<std::uint64_t>(hash_mb, 16) << 20) / 16 / 48), std::size_t{1} << 20));
     if (extra.multipv > 0) {
-      *out << RunMultiPv(pos, states, id, sfen, moves, nodes, extra.multipv, rulef, extra.ufz_allow, post, extra.maxlen)
+      *out << RunMultiPv(pos, states, id, sfen, moves, nodes, extra.multipv, rulef, extra.ufz_allow, post, extra.maxlen,
+                         extra.keep_table)
            << std::endl;
       g_option.root_max_len = -1;
       continue;
@@ -1154,7 +1167,9 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     g_option.nodes_limit = nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes;
     g_searcher.SetOption(g_option);
     const auto tc0 = std::chrono::steady_clock::now();
-    g_searcher.Clear();
+    if (!extra.keep_table) {
+      g_searcher.Clear();
+    }
     const auto clear_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tc0);
     komori::tt::g_gc_count_regular.store(0);
     komori::tt::g_tt_full_evictions.store(0);

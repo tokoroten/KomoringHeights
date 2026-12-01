@@ -60,10 +60,12 @@ Arguments (2026-12-02; an unknown argument stops the batch with "bad tsume-batch
 Input ends at EOF or a line `end`.
 
 Each question runs with 1 thread, the exact node limit and a **cleared transposition table**, so its answer does not
-depend on the questions before it (checked: the same batch reversed gives the same answers).
+depend on the questions before it (checked: the same batch reversed gives the same answers). A question with
+`"keepTable": true` keeps the table instead (see "keepTable" below); its answer then depends on the questions since
+the last one without it.
 
 Question (one JSON object per line): `id` (any JSON value, echoed), `sfen` plus optional `moves` (array of USI moves);
-optional `nodes`, `rulef`, `ufz`, `multipv`, `maxlen`, `pv`, `listMoves`.
+optional `nodes`, `rulef`, `ufz`, `multipv`, `maxlen`, `pv`, `listMoves`, `keepTable`.
 
 Answer: `id`, `verdict` (`mate` / `nomate` / `notWithin` / `unknown` / `error`), `state` (root `proven` / `disproven` /
 `repetition` / `unknown`), `nodes` (search nodes), `rootOr`, `rootSfen` (the position after `moves`), `mateLen` and
@@ -149,7 +151,8 @@ afresh (review item 2). The review's fixtures are unit tests: `RuleFTest.NoPromo
   function of the board alone (二歩, rank, and under the real rule the 打ち歩詰め test, which reads the board), so a
   superior attacker hand / inferior defender hand keeps every proof and the hand dominance of the table stays sound.
 - The table is tagged with the rule: `RuleTag` = 2 (rule F2) | 4 (pawn-drop mate legal); a change clears the table and a
-  saved table of the other rule is not loaded. tsume-batch clears the table for every question anyway.
+  saved table of the other rule is not loaded. tsume-batch clears the table for every question unless it carries
+  `"keepTable": true`; then the tag still clears it when the rule changes.
 
 ### multipv=N (listing of the root's checks)
 
@@ -466,7 +469,7 @@ deleted (its record stays in TSUME's `reports/work`); experiments use a branch o
 | Kind | Before | After |
 | --- | --- | --- |
 | tsume-batch arguments | hash, nodes, post, in, out, cert, certnodes, certsteps, certoracle, rulef, threads, clearlog, ufz, multipv, maxlen, multipvnodes, pv, pvnodes | hash, nodes, post, in, out, rulef, threads, ufz, multipv, maxlen, pv |
-| question fields | id, qid, sfen, moves, position, nodes, rulef, cert, certNodes, certSteps, certOracle, listMoves, pv, ufz, multipv, multipvNodes, targetLen, targetSearch, maxlen | id, sfen, moves, nodes, rulef, listMoves, pv, ufz, multipv, maxlen |
+| question fields | id, qid, sfen, moves, position, nodes, rulef, cert, certNodes, certSteps, certOracle, listMoves, pv, ufz, multipv, multipvNodes, targetLen, targetSearch, maxlen | id, sfen, moves, nodes, rulef, listMoves, pv, ufz, multipv, maxlen (and `keepTable`, added afterwards) |
 | answer fields removed | `cert`, `targetLen` / `withinTarget` / `belowTarget`, `pvOracle`, `"stop":"budget"` | |
 | USI options (fork) | ExactNodesLimit, RuleF2, PawnDropMateLegal | ExactNodesLimit (upstream PR branch) |
 | commands | tsume-batch, tsume-describe | tsume-batch |
@@ -475,3 +478,22 @@ deleted (its record stays in TSUME's `reports/work`); experiments use a branch o
 question's `nodes`, the same budget the driver sends; the driver never set `pvnodes`, so its answers do not change.
 An unknown batch argument is now an error, so a removed one is not silently ignored. `tests/cases.jsonl` and
 `usi_ref.py` take `sfen` + `moves`.
+
+## keepTable: one table per TSUME row (2026-12-02)
+
+TSUME's driver asks about 40 - 50 questions per catalog row, mostly on positions of the same tree (the main line, its
+children, the MultiPV listings). `"keepTable": true` in a question skips the table clear before it (and before each
+MultiPV child), so later questions reuse the proofs and disproofs of earlier ones. The driver sends it on every
+question of a row except the first one each engine process gets, so an answer depends only on that row's question
+sequence (never on other rows or on worker scheduling). The rule tag (rule F2 = rulef 1 / 2, ufz) still clears the
+table when a question runs under other rules than those that filled it; maxlen is a search bound, and KomoringHeights'
+entries carry their proven / disproven lengths, so bounded and unbounded questions share one table soundly (as the
+iterative deepening inside one search already does).
+
+Cycle set (148 rows, 8 workers, 20 M nodes per question, 256 MB; the row reset simulated by a wrapper around the
+driver; TSUME `reports/work/kh-fork-1130/opt-prune/`): PASS 128 -> 128, nothing newly failing, every row's record
+equal apart from the build stamp; nodes (search + pvNodes) 1,338.3 M -> 1,231.6 M (-8.0 %), search nodes 1,108.4 M ->
+1,035.8 M (-6.5 %). Per row: ruleB 6.37 M -> 5.96 M, regionCorrect 0.81 M -> 0.73 M, ufzFilter 0.64 M -> 0.59 M,
+regionF1 0.45 M -> 0.28 M, mainLine unchanged. Two failing rows stay failing but cheaper (one no longer reaches the
+row cost cap). test_batch check 27 compares kept and cleared answers on 13 positions x 4 rules and runs the kept batch
+twice (same answers and nodes).

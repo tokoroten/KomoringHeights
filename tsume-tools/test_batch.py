@@ -69,6 +69,10 @@ only them.
      length minimal.
  26. A bounded rulef=1 question (maxlen, a MultiPV listing) on a position with no mate at all is refuted
      at once (F2's unbounded no-mate settles it before F1 reads the bounded tree).
+ 27. "keepTable": true keeps the table of the previous question: on the 13 positions of check 25, each asked four
+     times in a row with other rules (rulef=1, rulef=0 + ufz=allow, rulef=2 + multipv all, rulef=1 again), the kept
+     table gives the verdicts, lengths, PVs and MultiPV lists of the cleared table, and the same batch run twice gives
+     the same answers (nodes included); the kept table saves nodes.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -177,6 +181,36 @@ def f1_nomate_check(binary, hash_mb):
     ok = not probs
     print(f'26. bounded rulef=1 questions on a no-mate position: {len(qs)} questions, problems {probs}',
           'ok' if ok else 'FAIL')
+    return int(not ok)
+
+
+def keep_table_check(binary, hash_mb):
+    """Check 27: "keepTable" keeps the previous question's table; answers equal the cleared table's, deterministic."""
+    rows = [l.rstrip('\n').split('\t') for l in open(os.path.join(HERE, 'tests', 'issue15.tsv'), encoding='utf-8')
+            if l.strip() and not l.startswith('#')]
+    seq =[{'rulef': 1}, {'rulef': 0, 'ufz': 'allow'}, {'rulef': 2, 'multipv': 'all'}, {'rulef': 1}]
+
+    def lines(keep):
+        return [json.dumps({'id': f'{r[0]}/{k}', 'sfen': r[1], **q, **({'keepTable': True} if keep and k else {})})
+                for r in rows for k, q in enumerate(seq)]
+
+    def answer(a):
+        mates = [(m['move'], m.get('mateLen'), m.get('pv')) for m in a.get('mates', [])]
+        return a['verdict'], a.get('mateLen'), a.get('mateLenMinimal'), a.get('pv'), mates
+
+    def nodes(a):
+        return a.get('nodes', 0) + a.get('pvNodes', 0)
+    args = 'post=MinLength pv=canonical nodes=20000000'
+    cleared = run_batch(binary, lines(False), hash_mb, args)
+    kept = run_batch(binary, lines(True), hash_mb, args)
+    again = run_batch(binary, lines(True), hash_mb, args)
+    probs = [(a['id'], answer(a)[:2], answer(b)[:2]) for a, b in zip(cleared, kept) if answer(a) != answer(b)]
+    probs += [(b['id'], 'not deterministic') for b, c in zip(kept, again) if (answer(b), nodes(b)) != (answer(c), nodes(c))]
+    if sum(map(nodes, kept)) >= sum(map(nodes, cleared)):
+        probs.append('the kept table saved no nodes (keepTable ignored?)')
+    ok = not probs
+    print(f'27. keepTable over {len(rows)} positions x {len(seq)} rules: nodes cleared {sum(map(nodes, cleared)):,} '
+          f'kept {sum(map(nodes, kept)):,}, problems {probs[:4]}', 'ok' if ok else 'FAIL')
     return int(not ok)
 
 
@@ -764,6 +798,7 @@ def main():
     # 25. shtsume issue #15 positions under rule F
     fails += issue15_check(binary, hash_mb)
     fails += f1_nomate_check(binary, hash_mb)
+    fails += keep_table_check(binary, hash_mb)
     fails += review_checks(binary, hash_mb)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)
