@@ -637,14 +637,25 @@ struct MpvChild {
   std::uint64_t total_nodes{0};
 };
 
+/// TSUME fork: 前の探索が深さの打ち切り（kDepthMax）に当たったか。打ち切りは千日手として返り、根では普通の反証になって
+/// 通常の表に残るので（その問いの答えは depthCutoff で unknown にする）、次の探索は keepTable でも表を消す
+/// （Codex のレビュー 2026-12-02 の指摘 1。打ち切りが無ければ答えもノード数も変わらない）
+bool g_table_after_cutoff = false;
+
+/// keepTable でも、前の探索が深さの打ち切りに当たっていれば表を消す
+void ClearTableUnlessKept(bool keep_table) {
+  if (!keep_table || g_table_after_cutoff) {
+    g_searcher.Clear();
+    g_table_after_cutoff = false;
+  }
+}
+
 /// 局面 pos（子の局面、AND の根）を、表を消して（keep_table なら前の表のまま）nodes の予算で探索する
 MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes, bool keep_table) {
   MpvChild out;
   g_option.nodes_limit = nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes;
   g_searcher.SetOption(g_option);
-  if (!keep_table) {
-    g_searcher.Clear();
-  }
+  ClearTableUnlessKept(keep_table);
   komori::tt::g_gc_count_regular.store(0);
   komori::tt::g_tt_full_evictions.store(0);
   komori::tt::g_gc_count_repetition.store(0);
@@ -664,6 +675,7 @@ MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes
   out.total_nodes = Threads.nodes_searched();
   out.nodes = out.total_nodes - g_canon_nodes - g_f1_kh_nodes;
   out.depth_cutoff = komori::g_depth_cutoff.load();
+  g_table_after_cutoff = g_table_after_cutoff || out.depth_cutoff;
   out.overflow = komori::g_move_overflow.load();
   out.min_certified = g_searcher.MinLengthCertified();
   if (out.state == komori::NodeState::kProven) {
@@ -1094,6 +1106,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   }
 
   g_batch_mode = true;
+  g_table_after_cutoff = false;
   std::string line;
   while (std::getline(*in, line)) {
     if (!line.empty() && line.back() == '\r') {
@@ -1173,9 +1186,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     g_option.nodes_limit = nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes;
     g_searcher.SetOption(g_option);
     const auto tc0 = std::chrono::steady_clock::now();
-    if (!extra.keep_table) {
-      g_searcher.Clear();
-    }
+    ClearTableUnlessKept(extra.keep_table);
     const auto clear_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tc0);
     komori::tt::g_gc_count_regular.store(0);
     komori::tt::g_tt_full_evictions.store(0);
@@ -1194,6 +1205,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     const auto state = g_search_result;
     const auto searched = Threads.nodes_searched() - g_canon_nodes - g_f1_kh_nodes;
     const bool depth_cutoff = komori::g_depth_cutoff.load();
+    g_table_after_cutoff = g_table_after_cutoff || depth_cutoff;
     std::string verdict = "unknown";
     if (state == komori::NodeState::kProven) {
       verdict = "mate";

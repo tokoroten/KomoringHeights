@@ -76,6 +76,9 @@ only them.
      rulef=1 post None; one process, as TSUME's driver uses it), the kept
      table gives the verdicts, lengths, PVs and MultiPV lists of the cleared table, and the same batch run twice gives
      the same answers (nodes included); the kept table saves nodes.
+ 28. keepTable within one rule (no clear by the rule tag) on the 13 positions of check 25 under rulef=2: maxlen 3, 9, 1,
+     none, 5, 11, 3 in one process, and post MinLength / None alternating; verdicts and certified lengths equal the
+     cleared table's.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -233,6 +236,39 @@ def keep_table_check(binary, hash_mb):
     ok = not probs
     print(f'27. keepTable over {len(rows)} positions x {len(seq)} rules: nodes cleared {sum(map(nodes, cleared)):,} '
           f'kept {sum(map(nodes, kept)):,}, problems {probs[:4]}', 'ok' if ok else 'FAIL')
+    return int(not ok)
+
+
+def keep_same_rule_check(binary, hash_mb):
+    """Check 28: keepTable within one rule (no tag clear): maxlen changes and post alternation."""
+    rows = [l.rstrip('\n').split('\t') for l in open(os.path.join(HERE, 'tests', 'issue15.tsv'), encoding='utf-8')
+            if l.strip() and not l.startswith('#')]
+    seqs = {
+        # rulef=2 lengths of these positions are 1 - 9 plies: bounds below, at and above the length, both orders
+        'maxlen': [{'rulef': 2, 'maxlen': m} for m in (3, 9, 1, 0, 5, 11, 3)],
+        'post': [{'rulef': 2, 'post': p} for p in ('MinLength', 'None', 'MinLength', 'None', 'None', 'MinLength')],
+    }
+    probs = []
+    for name, seq in seqs.items():
+        def lines(keep):
+            out = []
+            for r in rows:
+                for k, q in enumerate(seq):
+                    q = dict(q)
+                    if q.get('maxlen') == 0:
+                        del q['maxlen']
+                    out.append(json.dumps({'id': f'{r[0]}/{k}', 'sfen': r[1], **q,
+                                           **({'keepTable': True} if keep and k else {})}))
+            return out
+
+        def answer(a):
+            return a['verdict'], a.get('mateLen') if a.get('mateLenMinimal') else None, a.get('mateLenMinimal')
+        cleared = run_batch(binary, lines(False), hash_mb, 'nodes=20000000')
+        kept = run_batch(binary, lines(True), hash_mb, 'nodes=20000000')
+        probs += [(name, a['id'], answer(a), answer(b)) for a, b in zip(cleared, kept) if answer(a) != answer(b)]
+    ok = not probs
+    print(f'28. keepTable within one rule (maxlen up and down, post MinLength / None alternating): {len(rows)} '
+          f'positions, problems {probs[:4]}', 'ok' if ok else 'FAIL')
     return int(not ok)
 
 
@@ -826,6 +862,7 @@ def main():
     fails += issue15_check(binary, hash_mb)
     fails += f1_nomate_check(binary, hash_mb)
     fails += keep_table_check(binary, hash_mb)
+    fails += keep_same_rule_check(binary, hash_mb)
     fails += review_checks(binary, hash_mb)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)

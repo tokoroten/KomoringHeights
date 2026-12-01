@@ -531,3 +531,26 @@ same build without eps): only 1/4 met the bar (PASS 128 -> 129, nothing newly fa
 rulef 0 -1.46 % (median row ratio 0.970), rulef 2 +0.28 % (0.983). f1-testset-v2 gate (rulef=1): PASS with the same
 counts as before. The 36 children: settled at 200 M 21 -> 23, nodes of the 21 settled by both -12 %; still not
 within 20 M. Node counts and PVs no longer equal KomoringHeights 1.1.0, so test_batch check 1 compares verdicts only.
+
+## Codex review of 0e7a0ae0..45633605 (2026-12-02)
+
+One round (gpt-5.6-sol, medium; TSUME `reports/work/kh-fork-1130/codex-review-1202`). Two findings, neither reproduced:
+
+- **Depth cutoff and keepTable.** The depth limit (`kDepthMax` = 4000) returns a repetition starting at depth 0; at
+  the root it becomes an ordinary disproof and is written to the regular table. The question itself answers
+  `unknown` (`depthCutoff`), but a later question with `keepTable` (or a later MultiPV child) could read that entry as
+  final. tsume-batch now clears the table before the next search, even with `keepTable`, after any question or
+  MultiPV child that hit the cutoff (`ClearTableUnlessKept`). Without a cutoff nothing changes (cycle set identical in
+  questions and nodes). Untested: no position at hand reaches depth 4000 (none in the cycle set, the 2,403-row set or
+  the records), a build with a smaller `kDepthMax` crashes on deeper searches (arrays assume 4000), and a test hook
+  would need a runtime option, which the owner rule forbids.
+- **"Unbounded" means 4000 plies.** Every unbounded nomate in KomoringHeights means "no mate within 4000 plies"
+  (`kDepthMaxMateLen`); a mate longer than that is reported as no mate. The rulef=1 no-mate pre-check (06d9d9b6) reads
+  such an F2 no-mate as "no mate at any length". It is sound for the bounds it is used with (maxlen 17 to 41, rule B's
+  deep cap): rule F never changes whether a position is mate, and an F1 mate of L rule-F plies is an F2 mate of at
+  most about 8 L plies, because the replies F1 drops are interposition chains on one checking line (each capture
+  shortens the line, so at most 7 nested drops per defence node, 2 plies each); 8 x 41 is far below 4000.
+
+Tests added: test_batch check 28 (keepTable within one rule: maxlen 3, 9, 1, none, 5, 11, 3 in one process, and post
+MinLength / None alternating; verdicts and certified lengths equal the cleared table's) and the unit test
+`WidenedSecondPhi.Boundaries` (the 1+eps arithmetic at 0, small values, kInfinitePnDn - 1, kInfinitePnDn and above).

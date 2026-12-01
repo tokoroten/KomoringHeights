@@ -132,3 +132,20 @@ TEST_F(LocalExpansionTest, MaxChildren) {
   EXPECT_EQ(res.Pn(), std::max(pn1, pn2));
   EXPECT_EQ(res.Dn(), std::min(dn1, dn2));
 }
+
+TEST(WidenedSecondPhi, Boundaries) {
+  // 1+ε（ε = 1/4）: second_phi + 1 + second_phi / 4。無限大はそのまま、kInfinitePnDn で抑える
+  EXPECT_EQ(komori::WidenedSecondPhi(0), 1);
+  EXPECT_EQ(komori::WidenedSecondPhi(1), 2);
+  EXPECT_EQ(komori::WidenedSecondPhi(4), 6);
+  EXPECT_EQ(komori::WidenedSecondPhi(100), 126);
+  EXPECT_EQ(komori::WidenedSecondPhi(komori::kInfinitePnDn), komori::kInfinitePnDn);
+  EXPECT_EQ(komori::WidenedSecondPhi(komori::kInfinitePnDn + 5), komori::kInfinitePnDn);
+  EXPECT_EQ(komori::WidenedSecondPhi(komori::kInfinitePnDn - 1), komori::kInfinitePnDn);
+  // the largest values: just below the clamp, and the first ones clamped to kInfinitePnDn
+  const komori::PnDn below = komori::kInfinitePnDn / 5 * 4 - 8;  // below + 1 + below / 4 < kInfinitePnDn
+  EXPECT_EQ(komori::WidenedSecondPhi(below), below + 1 + below / 4);
+  EXPECT_LT(komori::WidenedSecondPhi(below), komori::kInfinitePnDn);
+  const komori::PnDn clamped = komori::kInfinitePnDn / 5 * 4 + 8;  // clamped + 1 + clamped / 4 > kInfinitePnDn
+  EXPECT_EQ(komori::WidenedSecondPhi(clamped), komori::kInfinitePnDn);
+}

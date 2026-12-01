@@ -101,6 +101,21 @@ inline std::optional<SearchResult> CheckObviousFinalOrNode(Node& n) {
  * 勝ちになる手は、以降の探索から除外される。除外されている手の個数は `excluded_moves_` で管理されている。
  * `BestMove()` や `FrontResult()` で現時点の最善手を取得するとき、除外された手は最善手に含まれないので注意すること。
  */
+/**
+ * @brief TSUME fork: 1+ε 法（Pawlewicz & Lew 2007）の、最善の子の phi のしきい値の上限
+ *
+ * 2 番目の子の phi の (1 + ε) 倍（+1）まで最善の子を読み続け、兄弟と行き来するたびに同じ局面を展開し直すのを減らす。
+ * ε = 1/4（2026-12-02、ε = 1/8・1/4・1/2 をサイクルセットで比べて採用。判定は変えない。TSUME
+ * reports/work/kh-fork-1130/eps）。無限大はそのまま、それ以外は kInfinitePnDn で抑える（uint64 であふれない:
+ * kInfinitePnDn は 2^63 未満なので second_phi + 1 + second_phi / 4 < 2^64）。
+ */
+constexpr PnDn WidenedSecondPhi(PnDn second_phi) noexcept {
+  if (second_phi >= kInfinitePnDn) {
+    return kInfinitePnDn;
+  }
+  return std::min<PnDn>(kInfinitePnDn, second_phi + 1 + second_phi / 4);
+}
+
 class LocalExpansion {
  private:
   /**
@@ -379,13 +394,7 @@ class LocalExpansion {
 
     const auto thphi = Phi(thpn, thdn, or_node_);
     const auto thdelta = Delta(thpn, thdn, or_node_);
-    // TSUME fork: 1+ε 法（Pawlewicz & Lew 2007）。最善の子のしきい値を 2 番目の phi の (1 + ε) 倍まで伸ばし、
-    // 兄弟と行き来するたびに同じ局面を展開し直すのを減らす。ε = 1/4（2026-12-02、ε = 1/8・1/4・1/2 をサイクルセットで
-    // 比べて採用。判定は変えない。TSUME reports/work/kh-fork-1130/eps）
-    const PnDn second_phi = GetSecondPhi();
-    const PnDn widened = second_phi >= kInfinitePnDn ? kInfinitePnDn
-                                                     : std::min<PnDn>(kInfinitePnDn, second_phi + 1 + second_phi / 4);
-    const auto child_thphi = std::min(thphi, widened);
+    const auto child_thphi = std::min(thphi, WidenedSecondPhi(GetSecondPhi()));
     const auto child_thdelta = NewThdeltaForBestMove(thdelta);
 
     if (or_node_) {
