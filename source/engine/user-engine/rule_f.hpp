@@ -13,7 +13,7 @@
  * - A drop r onto Q is futile iff S can capture the dropped piece on Q (non-promoting form first, then promoting; a
  *   form counts only if the legal move generator produces it (LEGAL_ALL: the promotion zone and the forced promotion
  *   of a piece with no further move are the generator's) and it gives check) and the defence position E after that
- *   capture is futile-mated. No cache: each drop is judged afresh. The answer depends on the dropped piece (the capture puts it in the attacker's hand and changes the
+ *   capture is futile-mated. No cache for single drops: each drop is judged afresh (under rulef=1, `g_rule_f_memo`, IsFutileMated is memoised per position by its full key, hands included; the verdict is a function of the position). The answer depends on the dropped piece (the capture puts it in the attacker's hand and changes the
  *   defender's next drops), so each drop is judged on its own.
  * - E is futile-mated iff E has no legal reply, or F2 applies to E and every legal reply of E is futile.
  *
@@ -26,6 +26,7 @@
 #define KOMORI_RULE_F_HPP_
 
 #include <atomic>
+#include <unordered_map>
 
 #include "../../position.h"
 
@@ -33,7 +34,20 @@ namespace komori {
 /// TSUME fork: 規約 F2（古典的な無駄合）で、無駄合を応手から外すか（USI オプション RuleF、既定 off）
 inline std::atomic<bool> g_rule_f2{false};
 
+/// TSUME fork: F2 の「無駄合だけで詰んでいるか」を局面（持ち駒こみのハッシュ）ごとに覚えるか（rulef=1 のときだけ。
+/// 答えは局面だけで決まるので、覚えても答えは変わらない。rulef=2 のノード数を前と同じに保つため、既定 off）
+inline std::atomic<bool> g_rule_f_memo{false};
+
 namespace rule_f {
+/// IsFutileMated の覚え（スレッドごと）。打ち歩詰めの扱いを変えたら Clear する
+inline std::unordered_map<Key, bool>& FutileMemo() {
+  static thread_local std::unordered_map<Key, bool> memo;
+  return memo;
+}
+inline void ClearFutileMemo() {
+  FutileMemo().clear();
+}
+
 /// 防御局面 pos（王手されている）の王手が、ただ 1 つの飛び駒による、間に空き升のある王手なら、その駒の升
 inline Square InterposableChecker(const Position& pos) {
   const Bitboard checkers = pos.checkers();
@@ -105,8 +119,27 @@ inline bool IsFutileDrop(Position& pos, Square s, Move r, int depth) {
   return futile;
 }
 
+bool IsFutileMatedImpl(Position& pos, int depth);
+
 /// 防御局面 pos（王手されている）が、無駄合だけで詰んでいるか
 inline bool IsFutileMated(Position& pos, int depth) {
+  if (!g_rule_f_memo.load(std::memory_order_relaxed)) {
+    return IsFutileMatedImpl(pos, depth);
+  }
+  auto& memo = FutileMemo();
+  const Key key = pos.key();
+  if (const auto it = memo.find(key); it != memo.end()) {
+    return it->second;
+  }
+  const bool v = IsFutileMatedImpl(pos, depth);
+  if (memo.size() >= (1U << 20)) {
+    memo.clear();
+  }
+  memo.emplace(key, v);
+  return v;
+}
+
+inline bool IsFutileMatedImpl(Position& pos, int depth) {
   MoveList<LEGAL_ALL> moves(pos);
   if (moves.size() == 0) {
     return pos.in_check();

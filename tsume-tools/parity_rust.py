@@ -115,7 +115,7 @@ def mode_ruleb(exe, recs, work, nodes, jobs):
             qid = f'{r["canonicalHash"][:16]}:{ply}'
             qs.append({'id': qid, 'sfen': r['sfen'], 'moves': line[:ply - 1], 'nodes': nodes, 'multipv': 999})
             meta[qid] = (r, ply, [c for c in rb['checks'] if c['ply'] == ply], line[ply - 1] if ply <= len(line) else None)
-    ans = run_kh(exe, work, 'ruleb', qs, f'nodes={nodes} rulef=0 post=None', jobs)
+    ans = run_kh(exe, work, 'ruleb', qs, f'nodes={nodes} rulef={RULEF[0] if RULEF[0] is not None else 0} post=None', jobs)
     matrix, diffs, extra, missing = {}, [], [], []
     for qid, (r, ply, checks, main_move) in meta.items():
         a = ans.get(qid)
@@ -173,7 +173,7 @@ def mode_ufz(exe, recs, work, nodes, jobs):
             if a:
                 ans[a['id']] = a
     else:
-        ans = run_kh(exe, work, 'ufz', qs, f'nodes={nodes} rulef=2 post=MinLength', jobs)
+        ans = run_kh(exe, work, 'ufz', qs, f'nodes={nodes} rulef={RULEF[0] if RULEF[0] is not None else 2} post=MinLength', jobs)
     by_rec = {}
     for (h, p), (r, mate) in meta.items():
         by_rec.setdefault(h, (r, mate, []))[2].append(p)
@@ -266,6 +266,8 @@ def mode_ufz(exe, recs, work, nodes, jobs):
 
 
 REUSE = [False]
+# --rulef N: KomoringHeights' rule F option (default: 0 for ruleb, 2 for ufz and mainline; 1 = F1 + F2)
+RULEF = [None]
 
 
 def mode_mainline(exe, recs, work, nodes, jobs):
@@ -279,9 +281,9 @@ def mode_mainline(exe, recs, work, nodes, jobs):
         qid = r['canonicalHash'][:16]
         qs.append({'id': qid, 'sfen': r['sfen'], 'nodes': nodes})
         meta[qid] = r
-    ans = run_kh(exe, work, 'mainline', qs, f'nodes={nodes} rulef=2 post=MinLength pv=canonical', jobs)
+    ans = run_kh(exe, work, 'mainline', qs, f'nodes={nodes} rulef={RULEF[0] if RULEF[0] is not None else 2} post=MinLength pv=canonical', jobs)
     c = {'rows': len(qs), 'sameLength': 0, 'samePv': 0, 'notMinimal': 0, 'notCanonical': 0, 'noMate': 0}
-    longer, shorter, other = [], [], []
+    longer, shorter, other, pv_diffs = [], [], [], []
     pv_diff_first = {}
     for qid, r in meta.items():
         a = ans.get(qid) or {}
@@ -302,11 +304,14 @@ def mode_mainline(exe, recs, work, nodes, jobs):
                 i = next(k for k in range(len(ml)) if a['pv'][k] != ml[k])
                 side = 'attacker' if i % 2 == 0 else 'defender'
                 pv_diff_first[side] = pv_diff_first.get(side, 0) + 1
+                pv_diffs.append({'sfen': r['sfen'], 'matePly': r['matePly'], 'firstDiff': i, 'side': side,
+                                 'canonical': a.get('pvCanonical'), 'khPv': a['pv'], 'mainLine': ml})
         else:
             (longer if a['mateLen'] > r['matePly'] else shorter).append(
                 {'sfen': r['sfen'], 'matePly': r['matePly'], 'khLen': a['mateLen'], 'minimal': a.get('mateLenMinimal'),
                  'khPv': a['pv'], 'mainLine': ml, 'status': r['judgement'].get('status')})
-    rep = {**c, 'pvFirstDifference': pv_diff_first, 'khLonger': longer, 'khShorter': shorter, 'other': other}
+    rep = {**c, 'pvFirstDifference': pv_diff_first, 'khLonger': longer, 'khShorter': shorter, 'other': other,
+           'pvDiffs': pv_diffs}
     json.dump(rep, open(os.path.join(work, 'mainline-report.json'), 'w', encoding='utf-8'), indent=1)
     print(f'mainline: {c["rows"]} rows; KH length == matePly on {c["sameLength"]} (KH longer {len(longer)}, shorter '
           f'{len(shorter)}, no mate / unknown {c["noMate"]}); of the equal lengths, PV == record main line on '
@@ -326,6 +331,8 @@ def main():
     os.makedirs(work, exist_ok=True)
     recs = load_records(rdir)
     REUSE[0] = '--reuse' in args
+    if '--rulef' in args:
+        RULEF[0] = int(args[args.index('--rulef') + 1])
     if mode == 'ruleb':
         mode_ruleb(exe, recs, work, nodes, jobs)
     elif mode == 'mainline':

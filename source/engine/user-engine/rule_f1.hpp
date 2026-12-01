@@ -1,0 +1,872 @@
+/**
+ * @file rule_f1.hpp
+ *
+ * TSUME fork: rule F "classical" = F1 + F2 of TSUME's rules contract (`docs/rules.md`, rule F, "The ply bound counts
+ * rule-F plies"), ported from TSUME's Rust solver (`tools/tsume-solver/src/solver.rs` `oracle` and friends,
+ * `construct.rs`, `exact.rs` `designated_main_line`). It runs outside KomoringHeights' df-pn, after it, and decides
+ * mate lengths and the designated main line; the df-pn itself is unchanged (it searches under F2 alone).
+ *
+ * The credit oracle `Oracle::Mate(n, b)` answers "is `n` mate within `b` rule-F plies?" as yes / no / unknown (budget).
+ *
+ * - Attack node: no at b = 0; else yes iff some check (USI order, stop at the first yes) leads to a defence node that is
+ *   mate within b - 1.
+ * - Defence node: its replies are KomoringHeights' MovePicker replies, so F2 has already removed the futile drops of an
+ *   all-drop node (`rule_f.hpp`). No reply: yes (mate, or every reply futile). Else no at b = 0. Else, when the node is
+ *   a *credit line* (one sliding checker with empty squares between, and the replies hold both drops and other
+ *   replies), the F1 test below; otherwise every reply's child must be mate within b - 1.
+ * - Credit line at bound k (k >= 2, else no): every other reply's child must be mate within k - 1. With q = the largest
+ *   even bound <= k and W = "some other reply's child is not mate within q - 2" (dist_other = q), a drop r is useless
+ *   when some capture form of the checker (non-promotion first, then promotion; legal checks only) leads to a defence
+ *   node E_r that is mate within q, and W holds. Neither the drop nor the capture consumes any of the bound. A drop that
+ *   is not useless needs its child mate within k - 1. (Rust `oracle_credit_line`, `oracle_witness`, `oracle_capture`.)
+ *
+ * Termination: every step lowers the bound, except the credit step (E_r is asked at q <= k), which lowers the
+ * defender's hand by the dropped piece, so (bound, defender hand) decreases lexicographically. The table keeps, per
+ * position, the smallest bound proven mate and the largest bound proven not mate (a mate within b is a mate within every
+ * larger bound, a refutation at b holds at every smaller one); unknown is never stored. An optional *shortcut* may
+ * answer "mate within b" from elsewhere (KomoringHeights' bounded F2 search): sound because a mate within b under F2 is
+ * a mate within b under F1 + F2 (`docs/rules.md`: plain or F2 mate within b implies F mate within b).
+ *
+ * `MainLine` then builds, from yes / no questions to the oracle, the part of the solution graph the designated main
+ * line reads (Rust `construct.rs` + `exact.rs`): mate length by ascending bounds, correct moves C(n) at attack nodes,
+ * the longest replies L(m) that are not useless at defence nodes (F1 flags: a drop at a credit line is useless when a
+ * capture form's E is mate within dist_other, the exact longest other reply), Amari / Clean (rule C), P(m), and the walk
+ * that keeps the child whose Clean equals the node's, ties on the main-line key (USI without '+', then the promotion
+ * before its non-promoting twin).
+ */
+#ifndef KOMORI_RULE_F1_HPP_
+#define KOMORI_RULE_F1_HPP_
+
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "../../usi.h"
+#include "move_picker.hpp"
+#include "node.hpp"
+#include "rule_f.hpp"
+
+namespace komori {
+namespace rule_f1 {
+/// 3 値の答え
+enum class Tri : std::uint8_t { kNo, kYes, kUnknown };
+
+inline Tri And3(Tri a, Tri b) {
+  if (a == Tri::kNo || b == Tri::kNo) {
+    return Tri::kNo;
+  }
+  if (a == Tri::kUnknown || b == Tri::kUnknown) {
+    return Tri::kUnknown;
+  }
+  return Tri::kYes;
+}
+inline Tri Or3(Tri a, Tri b) {
+  if (a == Tri::kYes || b == Tri::kYes) {
+    return Tri::kYes;
+  }
+  if (a == Tri::kUnknown || b == Tri::kUnknown) {
+    return Tri::kUnknown;
+  }
+  return Tri::kNo;
+}
+inline Tri Not3(Tri a) {
+  return a == Tri::kYes ? Tri::kNo : a == Tri::kNo ? Tri::kYes : Tri::kUnknown;
+}
+
+/// 手の USI の文字列の順と同じ順の整数（文字列を作らずに並べる）。盤上の手 "7c8c" / "7c8c+" は数字 < 英大文字なので
+/// 打つ手 "P*7b" より先。打つ手は駒の文字（B G L N P R S）、升の順
+inline std::uint32_t UsiKey(Move m) {
+  const Square to = to_sq(m);
+  if (is_drop(m)) {
+    static constexpr char kLetter[] = {' ', 'P', 'L', 'N', 'S', 'B', 'R', 'G'};
+    const auto pt = static_cast<int>(move_dropped_piece(m));
+    const char c = (pt >= 1 && pt <= 7) ? kLetter[pt] : 'Z';
+    return (1U << 30) | (static_cast<std::uint32_t>(c) << 16) | (static_cast<std::uint32_t>(file_of(to)) << 8) |
+           static_cast<std::uint32_t>(rank_of(to));
+  }
+  const Square from = from_sq(m);
+  return (static_cast<std::uint32_t>(file_of(from)) << 20) | (static_cast<std::uint32_t>(rank_of(from)) << 16) |
+         (static_cast<std::uint32_t>(file_of(to)) << 12) | (static_cast<std::uint32_t>(rank_of(to)) << 8) |
+         (is_promote(m) ? 1U : 0U);
+}
+
+/// 局面の手（KomoringHeights の MovePicker）を USI の順で（文字列なし）
+inline std::vector<Move> SortedMoveList(const Node& n) {
+  std::vector<Move> out;
+  for (const auto& m : MovePicker{n}) {
+    out.push_back(m.move);
+  }
+  std::sort(out.begin(), out.end(), [](Move a, Move b) { return UsiKey(a) < UsiKey(b); });
+  return out;
+}
+
+/// 局面の手（KomoringHeights の MovePicker）を USI の文字列の順で
+inline std::vector<std::pair<std::string, Move>> SortedMoves(const Node& n) {
+  std::vector<std::pair<std::string, Move>> out;
+  for (const auto& m : MovePicker{n}) {
+    out.emplace_back(USI::move(m.move), m.move);
+  }
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  return out;
+}
+
+/// 主線の並べ方の鍵（Rust `main_line_key`）: '+' を除いた USI、次に成を不成より先に
+inline std::pair<std::string, int> MainLineKey(const std::string& usi) {
+  if (!usi.empty() && usi.back() == '+') {
+    return {usi.substr(0, usi.size() - 1), 0};
+  }
+  return {usi, 1};
+}
+
+/// 王手の線（ただ 1 つの飛び駒、間に空き升）。credit line になるかどうかは応手で決まる
+struct CheckLine {
+  Square checker{SQ_NB};
+  Bitboard between{};
+  bool Interposes(Move m) const { return is_drop(m) && between.test(to_sq(m)); }
+};
+
+/// 防御局面 n の credit line（合える王手で、応手に線上への打つ手とそれ以外の両方がある）。無ければ checker = SQ_NB
+inline CheckLine CreditLine(const Node& n, const std::vector<Move>& replies) {
+  CheckLine line;
+  const Square s = rule_f::InterposableChecker(n.Pos());
+  if (s == SQ_NB) {
+    return line;
+  }
+  line.checker = s;
+  line.between = between_bb(s, n.Pos().king_square(n.Pos().side_to_move()));
+  std::size_t drops = 0;
+  for (const Move m : replies) {
+    if (line.Interposes(m)) {
+      ++drops;
+    }
+  }
+  if (drops == 0 || drops == replies.size()) {
+    line.checker = SQ_NB;
+  }
+  return line;
+}
+inline CheckLine CreditLine(const Node& n, const std::vector<std::pair<std::string, Move>>& replies) {
+  std::vector<Move> moves;
+  for (const auto& [usi, m] : replies) {
+    moves.push_back(m);
+  }
+  return CreditLine(n, moves);
+}
+
+/// 打つ手のあとの攻方の局面 pos で、checker s が q の駒を取る手（不成、成の順。合法手の生成器が出し、王手になるもの）
+inline std::vector<Move> CaptureForms(const Position& pos, Square s, Square q) {
+  std::vector<Move> out;
+  const MoveList<LEGAL_ALL> moves(pos);
+  for (const bool promote : {false, true}) {
+    for (const auto& em : moves) {
+      const Move c = em.move;
+      if (is_drop(c) || from_sq(c) != s || to_sq(c) != q || is_promote(c) != promote) {
+        continue;
+      }
+      if (pos.gives_check(c)) {
+        out.push_back(c);
+      }
+    }
+  }
+  return out;
+}
+
+/// 規約 F（F1 + F2）での「b 手以内に詰むか」の oracle（Rust `Solver::oracle`）
+class Oracle {
+ public:
+  using MoveVec = std::vector<Move>;
+  /// 外から「b 手以内に詰むか」を言える近道（kUnknown は何も言わない）。f1 では kYes だけを返すこと
+  /// （F2 の詰みは F でも詰みだが、F2 の不詰は F の不詰ではない）
+  using Shortcut = std::function<Tri(Node& n, int bound)>;
+  /// 打ち切りの判定（true で予算切れ）
+  using Stop = std::function<bool()>;
+  /// 手を試す順の手がかり: 手 m のあとの局面の（F2 で詰まないと分かっている手数、詰むと分かっている手数）。
+  /// 分からなければ (-1, INT_MAX)。順を変えるだけで、答えは変わらない（予算が足りれば）
+  using Hint = std::function<std::pair<int, int>(Node& n, Move m)>;
+
+  /// f1: 規約 F の F1（credit line）を使うか。false なら応手は MovePicker のまま（rulef=2 なら F2、rulef=0 なら規約 F なし）
+  Oracle(std::uint64_t node_budget, Shortcut shortcut = {}, Stop stop = {}, Hint hint = {}, bool f1 = true)
+      : budget_{node_budget},
+        shortcut_{std::move(shortcut)},
+        stop_{std::move(stop)},
+        hint_{std::move(hint)},
+        f1_{f1} {}
+
+  bool F1() const { return f1_; }
+
+  std::uint64_t Nodes() const { return nodes_; }
+  bool Exhausted() const { return exhausted_; }
+
+  /// n（攻方・玉方どちらの手番でも）が bound 手以内に詰むか
+  Tri Mate(Node& n, int bound) {
+    if (bound < 0) {
+      return Tri::kNo;
+    }
+    const Key key = n.GetKey();
+    auto it = table_.find(key);
+    if (it != table_.end()) {
+      if (bound >= it->second.mate_min) {
+        return Tri::kYes;
+      }
+      if (bound <= it->second.refuted_max) {
+        return Tri::kNo;
+      }
+    }
+    if ((budget_ != 0 && nodes_ >= budget_) || (stop_ && stop_())) {
+      exhausted_ = true;
+      return Tri::kUnknown;
+    }
+    ++nodes_;
+    const Tri r = n.IsOrNode() ? Attack(n, bound) : Defense(n, bound);
+    if (r != Tri::kUnknown) {
+      auto& e = table_[key];
+      if (r == Tri::kYes) {
+        e.mate_min = std::min(e.mate_min, bound);
+      } else {
+        e.refuted_max = std::max(e.refuted_max, bound);
+      }
+    }
+    return r;
+  }
+
+  /// 局面 n の、打つ手 r（線上への合駒）の取る手のあとの局面 E のどれかが bound 手以内に詰むか（Rust `oracle_capture`）
+  Tri Capture(Node& n, const CheckLine& line, Move r, int bound) {
+    n.DoMove(r);
+    const auto forms = CaptureForms(n.Pos(), line.checker, to_sq(r));
+    Tri result = Tri::kNo;
+    for (const Move c : forms) {
+      n.DoMove(c);
+      const Tri after = Mate(n, bound);
+      n.UndoMove();
+      result = Or3(result, after);
+      if (result == Tri::kYes) {
+        break;
+      }
+    }
+    n.UndoMove();
+    return result;
+  }
+
+ private:
+  struct Entry {
+    int mate_min{std::numeric_limits<int>::max()};
+    int refuted_max{-1};
+  };
+
+  Tri Child(Node& n, Move m, int bound) {
+    n.DoMove(m);
+    const Tri r = Mate(n, bound);
+    n.UndoMove();
+    return r;
+  }
+
+  /// 表だけで分かる答え（分からなければ kUnknown）
+  Tri Known(Key key, int bound) const {
+    if (bound < 0) {
+      return Tri::kNo;
+    }
+    const auto it = table_.find(key);
+    if (it != table_.end()) {
+      if (bound >= it->second.mate_min) {
+        return Tri::kYes;
+      }
+      if (bound <= it->second.refuted_max) {
+        return Tri::kNo;
+      }
+    }
+    return Tri::kUnknown;
+  }
+
+  /// 局面の手（USI の順）。局面ごとに覚える（手生成と F2 の無駄合の判定は重い）
+  std::shared_ptr<const MoveVec> Moves(Node& n) {
+    const Key key = n.GetKey();
+    if (const auto it = moves_.find(key); it != moves_.end()) {
+      return it->second;
+    }
+    if (moves_.size() >= kMovesCap) {
+      moves_.clear();  // 呼び手の持つ shared_ptr は生きたまま
+    }
+    auto moves = std::make_shared<const MoveVec>(SortedMoveList(n));
+    moves_.emplace(key, moves);
+    return moves;
+  }
+
+  /// 手を試す順（USI の順を、手がかりで安定に並べ替える）。attack: 詰む手数の短い順。defense: 詰まない手数の長い順
+  std::vector<std::size_t> Order(Node& n, const MoveVec& moves, bool attack, int bound) {
+    std::vector<std::size_t> idx(moves.size());
+    for (std::size_t i = 0; i < idx.size(); ++i) {
+      idx[i] = i;
+    }
+    if (!hint_ || moves.size() < 2 || bound <= 2) {
+      return idx;
+    }
+    std::vector<int> score(moves.size());
+    for (std::size_t i = 0; i < moves.size(); ++i) {
+      const auto [disproven, proven] = hint_(n, moves[i]);
+      score[i] = attack ? proven : -disproven;
+    }
+    std::stable_sort(idx.begin(), idx.end(), [&](std::size_t a, std::size_t b) { return score[a] < score[b]; });
+    return idx;
+  }
+
+  Tri Attack(Node& n, int bound) {
+    if (bound <= 0) {
+      return Tri::kNo;
+    }
+    const auto moves_ptr = Moves(n);
+    const auto& moves = *moves_ptr;
+    for (const Move m : moves) {
+      if (Known(n.KeyAfter(m), bound - 1) == Tri::kYes) {
+        return Tri::kYes;
+      }
+    }
+    if (shortcut_ && (bound >= 3 || !f1_)) {
+      const Tri t = shortcut_(n, bound);
+      if (t != Tri::kUnknown) {
+        return t;
+      }
+    }
+    Tri result = Tri::kNo;
+    for (const auto i : Order(n, moves, true, bound)) {
+      result = Or3(result, Child(n, moves[i], bound - 1));
+      if (result == Tri::kYes) {
+        break;
+      }
+    }
+    return result;
+  }
+
+  /// 盤上の駒を動かす合法の応手があるか（打つ手でない応手があれば F2 は当たらない）
+  static bool HasLegalBoardMove(const Position& pos) {
+    for (const auto& m : MoveList<LEGAL_ALL>(pos)) {
+      if (!is_drop(m.move)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Tri Defense(Node& n, int bound) {
+    // 0 手: 盤上の駒を動かす応手があれば詰みではない（Rust `oracle_defense` と同じ近道。応手の一覧と F2 の判定を省く）
+    if (bound <= 0 && moves_.find(n.GetKey()) == moves_.end() && HasLegalBoardMove(n.Pos())) {
+      return Tri::kNo;
+    }
+    const auto replies_ptr = Moves(n);
+    const auto& replies = *replies_ptr;
+    if (replies.empty()) {
+      // 応手が無い（RuleF2 では、無駄合だけの局面も応手が無い）。王手されていなければ詰みではない
+      return n.Pos().in_check() ? Tri::kYes : Tri::kNo;
+    }
+    if (bound <= 0) {
+      return Tri::kNo;
+    }
+    if (!f1_ && shortcut_) {
+      const Tri t = shortcut_(n, bound);
+      if (t != Tri::kUnknown) {
+        return t;
+      }
+    }
+    const CheckLine line = f1_ ? CreditLine(n, replies) : CheckLine{};
+    if (line.checker == SQ_NB) {
+      for (const Move m : replies) {
+        if (Known(n.KeyAfter(m), bound - 1) == Tri::kNo) {
+          return Tri::kNo;
+        }
+      }
+      Tri result = Tri::kYes;
+      for (const auto i : Order(n, replies, false, bound)) {
+        result = And3(result, Child(n, replies[i], bound - 1));
+        if (result == Tri::kNo) {
+          break;
+        }
+      }
+      return result;
+    }
+    return CreditLineNode(n, replies, line, bound);
+  }
+
+  /// Rust `oracle_credit_line`
+  Tri CreditLineNode(Node& n, const MoveVec& replies, const CheckLine& line,
+                     int bound) {
+    // 打つ手でない応手の子（攻方）は 0 手では詰まないので、1 手以内では詰まない
+    if (bound < 2) {
+      return Tri::kNo;
+    }
+    Tri result = Tri::kYes;
+    // 打つ手でない応手（USI の順では打つ手より先）。どれかが表で詰まないと分かれば、それで決まる
+    for (const Move m : replies) {
+      if (!line.Interposes(m) && Known(n.KeyAfter(m), bound - 1) == Tri::kNo) {
+        return Tri::kNo;
+      }
+    }
+    for (const auto i : Order(n, replies, false, bound)) {
+      const Move m = replies[i];
+      if (line.Interposes(m)) {
+        continue;
+      }
+      result = And3(result, Child(n, m, bound - 1));
+      if (result == Tri::kNo) {
+        return Tri::kNo;
+      }
+    }
+    const int q = bound & ~1;
+    bool have_witness = false;
+    Tri witness = Tri::kUnknown;
+    for (const Move m : replies) {
+      if (!line.Interposes(m)) {
+        continue;
+      }
+      const Tri credit = (have_witness && witness == Tri::kNo) ? Tri::kNo : Capture(n, line, m, q);
+      if (credit != Tri::kNo) {
+        if (!have_witness) {
+          witness = Witness(n, replies, line, q);
+          have_witness = true;
+        }
+        if (And3(credit, witness) == Tri::kYes) {
+          continue;  // 無駄合（F1）
+        }
+      }
+      const Tri child = Child(n, m, bound - 1);
+      const Tri saved = credit == Tri::kNo ? Tri::kNo : And3(credit, have_witness ? witness : Tri::kUnknown);
+      result = And3(result, Or3(child, saved));
+      if (result == Tri::kNo) {
+        return Tri::kNo;
+      }
+    }
+    return result;
+  }
+
+  /// Rust `oracle_witness`: 打つ手でない応手の子のどれかが q - 2 手以内に詰まない（dist_other = q）
+  Tri Witness(Node& n, const MoveVec& replies, const CheckLine& line, int q) {
+    Tri result = Tri::kNo;
+    for (const Move m : replies) {
+      if (line.Interposes(m)) {
+        continue;
+      }
+      result = Or3(result, Not3(Child(n, m, q - 2)));
+      if (result == Tri::kYes) {
+        break;
+      }
+    }
+    return result;
+  }
+
+  static constexpr std::size_t kMovesCap = 1U << 20;
+
+  std::uint64_t budget_;
+  Shortcut shortcut_;
+  Stop stop_;
+  Hint hint_;
+  bool f1_;
+  std::unordered_map<Key, std::shared_ptr<const MoveVec>> moves_;
+  std::uint64_t nodes_{0};
+  bool exhausted_{false};
+  std::unordered_map<Key, Entry> table_;
+};
+
+/// MainLine の答え
+struct Result {
+  /// kYes: upper 手以内に詰み（len と pv がある）。kNo: upper 手以内に詰まない。kUnknown: 予算切れ
+  Tri status{Tri::kUnknown};
+  int len{-1};
+  /// len が最短と確かめられたか（小さい手数がすべて kNo）
+  bool minimal{false};
+  std::vector<Move> pv;
+  /// pv が主線（Rust `designated_main_line` と同じ選び方）か。false なら、予算切れで USI の順の貪欲な手順
+  bool canonical{false};
+};
+
+/// 規約 F の詰み手数と主線（Rust `construct.rs` の組み立てと `exact.rs` の `designated_main_line`）
+class MainLine {
+ public:
+  MainLine(Oracle& oracle, std::size_t node_cap) : oracle_{oracle}, node_cap_{node_cap} {}
+
+  /// n（根）が upper 手以内に詰むなら、その手数と主線。len_known なら upper が最短の手数と分かっている（確かめるだけ）
+  Result Solve(Node& n, int upper, bool len_known = false) {
+    Result out;
+    const int parity = n.IsOrNode() ? 1 : 0;
+    if (upper < parity) {
+      out.status = Tri::kNo;
+      return out;
+    }
+    if ((upper - parity) % 2 != 0) {
+      --upper;
+    }
+    const Tri top = oracle_.Mate(n, upper);
+    if (top != Tri::kYes) {
+      out.status = top;
+      return out;
+    }
+    int len = upper;
+    bool minimal = true;
+    for (int b = parity; b < upper && !len_known; b += 2) {
+      const Tri r = oracle_.Mate(n, b);
+      if (r == Tri::kYes) {
+        len = b;
+        break;
+      }
+      if (r == Tri::kUnknown) {
+        minimal = false;
+        break;
+      }
+    }
+    out.status = Tri::kYes;
+    out.len = len;
+    out.minimal = minimal;
+    if (!minimal) {
+      return out;  // 手数が決まらない: 手順は作らない（呼び手が KomoringHeights の手順に戻す）
+    }
+    abort_ = false;
+    const int root = n.IsOrNode() ? BuildAttack(n, len) : BuildDefense(n, len);
+    if (!abort_ && root >= 0) {
+      out.pv = Walk(root);
+      out.canonical = true;
+      return out;
+    }
+    // 組み立てが予算を超えた: USI の順の貪欲な手順（各局面の C(n) / L(m) だけを読む）
+    abort_ = false;
+    nodes_.clear();
+    memo_.clear();
+    out.pv = Greedy(n, len);
+    if (abort_) {
+      out.pv.clear();
+    }
+    return out;
+  }
+
+ private:
+  struct Edge {
+    std::string usi;
+    Move move;
+    int child;
+  };
+  struct BNode {
+    bool attack{false};
+    bool leaf{false};
+    int hand{0};  ///< 葉での攻方の持ち駒の枚数
+    /// 攻方: C(n)。玉方: L(m)（無駄合でない最長の応手）
+    std::vector<Edge> edges;
+  };
+
+  static int HandCount(const Node& n) {
+    const Hand h = n.OrHand();
+    int c = 0;
+    for (const PieceType pt : {ROOK, BISHOP, GOLD, SILVER, KNIGHT, LANCE, PAWN}) {
+      c += hand_count(h, pt);
+    }
+    return c;
+  }
+
+  bool Yes(Node& n, int bound) {
+    const Tri r = oracle_.Mate(n, bound);
+    if (r == Tri::kUnknown) {
+      abort_ = true;
+    }
+    return r == Tri::kYes;
+  }
+
+  bool ChildYes(Node& n, Move m, int bound) {
+    n.DoMove(m);
+    const bool r = Yes(n, bound);
+    n.UndoMove();
+    return r;
+  }
+
+  /// 子の正確な詰み手数（upper 手以内に詰むことは分かっている）。小さい手数から（Rust `distance`）
+  int ChildDistance(Node& n, Move m, int upper) {
+    n.DoMove(m);
+    int d = upper;
+    for (int b = n.IsOrNode() ? 1 : 0; b < upper && !abort_; b += 2) {
+      if (Yes(n, b)) {
+        d = b;
+        break;
+      }
+    }
+    n.UndoMove();
+    return d;
+  }
+
+  /// 攻方の局面の正しい手 C(n)（d - 1 手以内に詰む子への王手）を USI の順で
+  std::vector<std::pair<std::string, Move>> Correct(Node& n, int d) {
+    std::vector<std::pair<std::string, Move>> out;
+    for (const auto& [usi, m] : SortedMoves(n)) {
+      if (ChildYes(n, m, d - 1)) {
+        out.emplace_back(usi, m);
+      }
+      if (abort_) {
+        break;
+      }
+    }
+    return out;
+  }
+
+  /// 玉方の局面（詰み手数 delta）の L(m): 無駄合でない応手のうち最長（子が delta - 3 手以内に詰まない）のもの
+  std::vector<std::pair<std::string, Move>> Longest(Node& n, int delta) {
+    std::vector<std::pair<std::string, Move>> out;
+    const auto replies = SortedMoves(n);
+    const CheckLine line = oracle_.F1() ? CreditLine(n, replies) : CheckLine{};
+    std::vector<bool> useless(replies.size(), false);
+    if (line.checker != SQ_NB) {
+      // dist_other: 打つ手でない応手の最長（Rust `mate_replies`）
+      int dist_other = 0;
+      bool at_top = false;
+      for (const auto& [usi, m] : replies) {
+        if (line.Interposes(m)) {
+          continue;
+        }
+        if (!ChildYes(n, m, delta - 1)) {
+          abort_ = true;  // 詰む玉方の局面なのに詰まない応手: 食い違い
+          return out;
+        }
+        if (delta - 3 < 1 || !ChildYes(n, m, delta - 3)) {
+          at_top = true;
+        }
+        if (abort_) {
+          return out;
+        }
+      }
+      if (at_top) {
+        dist_other = delta;
+      } else {
+        for (const auto& [usi, m] : replies) {
+          if (!line.Interposes(m)) {
+            dist_other = std::max(dist_other, 1 + ChildDistance(n, m, delta - 1));
+          }
+        }
+      }
+      for (std::size_t i = 0; i < replies.size() && !abort_; ++i) {
+        if (!line.Interposes(replies[i].second)) {
+          continue;
+        }
+        const Tri credit = oracle_.Capture(n, line, replies[i].second, dist_other);
+        if (credit == Tri::kUnknown) {
+          abort_ = true;
+        }
+        useless[i] = credit == Tri::kYes;
+      }
+    }
+    for (std::size_t i = 0; i < replies.size() && !abort_; ++i) {
+      if (useless[i]) {
+        continue;
+      }
+      const Move m = replies[i].second;
+      if (!ChildYes(n, m, delta - 1)) {
+        abort_ = true;  // 無駄合でない応手が詰まない: 食い違い
+        break;
+      }
+      if (delta - 3 < 1 || !ChildYes(n, m, delta - 3)) {
+        out.push_back(replies[i]);
+      }
+    }
+    if (!abort_ && out.empty()) {
+      abort_ = true;
+    }
+    return out;
+  }
+
+  int NewNode(Node& n, int d, bool attack) {
+    const auto k = std::make_pair(n.GetKey(), d);
+    if (auto it = memo_.find(k); it != memo_.end()) {
+      return it->second;
+    }
+    if (nodes_.size() >= node_cap_) {
+      abort_ = true;
+      return -1;
+    }
+    const int id = static_cast<int>(nodes_.size());
+    memo_.emplace(k, id);
+    nodes_.emplace_back();
+    nodes_[id].attack = attack;
+    return -id - 2;  // 新しい節（呼び手が中身を作る）
+  }
+
+  int BuildAttack(Node& n, int d) {
+    const int got = NewNode(n, d, true);
+    if (got >= 0 || got == -1) {
+      return got;
+    }
+    const int id = -got - 2;
+    const auto correct = Correct(n, d);
+    for (const auto& [usi, m] : correct) {
+      if (abort_) {
+        return -1;
+      }
+      n.DoMove(m);
+      const int child = BuildDefense(n, d - 1);
+      n.UndoMove();
+      if (child < 0) {
+        abort_ = true;
+        return -1;
+      }
+      nodes_[id].edges.push_back(Edge{usi, m, child});
+    }
+    if (correct.empty()) {
+      abort_ = true;
+    }
+    return abort_ ? -1 : id;
+  }
+
+  int BuildDefense(Node& n, int delta) {
+    const int got = NewNode(n, delta, false);
+    if (got >= 0 || got == -1) {
+      return got;
+    }
+    const int id = -got - 2;
+    if (MovePicker{n}.empty()) {
+      nodes_[id].leaf = true;
+      nodes_[id].hand = HandCount(n);
+      return id;
+    }
+    const auto longest = Longest(n, delta);
+    for (const auto& [usi, m] : longest) {
+      if (abort_) {
+        return -1;
+      }
+      n.DoMove(m);
+      const int child = BuildAttack(n, delta - 1);
+      n.UndoMove();
+      if (child < 0) {
+        abort_ = true;
+        return -1;
+      }
+      nodes_[id].edges.push_back(Edge{usi, m, child});
+    }
+    return abort_ ? -1 : id;
+  }
+
+  bool Amari(int id) {
+    if (auto it = amari_.find(id); it != amari_.end()) {
+      return it->second;
+    }
+    const auto nd = nodes_[id];
+    bool v = false;
+    if (nd.leaf) {
+      v = nd.hand > 0;
+    } else if (nd.attack) {
+      v = std::any_of(nd.edges.begin(), nd.edges.end(), [&](const Edge& e) { return Amari(e.child); });
+    } else {
+      v = std::all_of(nd.edges.begin(), nd.edges.end(), [&](const Edge& e) { return Amari(e.child); });
+    }
+    amari_[id] = v;
+    return v;
+  }
+
+  /// P(m): L(m) のうち子が Amari でないもの（どれも Amari なら L(m) 全部）
+  std::vector<Edge> Candidates(int id) {
+    const auto edges = nodes_[id].edges;
+    std::vector<Edge> clean;
+    for (const auto& e : edges) {
+      if (!Amari(e.child)) {
+        clean.push_back(e);
+      }
+    }
+    return clean.empty() ? edges : clean;
+  }
+
+  std::vector<Edge> Region(int id) {
+    return nodes_[id].attack ? nodes_[id].edges : Candidates(id);
+  }
+
+  bool Clean(int id) {
+    if (auto it = clean_.find(id); it != clean_.end()) {
+      return it->second;
+    }
+    const auto nd = nodes_[id];
+    bool v = false;
+    if (nd.leaf) {
+      v = nd.hand == 0;
+    } else if (nd.attack) {
+      v = std::any_of(nd.edges.begin(), nd.edges.end(), [&](const Edge& e) { return Clean(e.child); });
+    } else {
+      const auto p = Candidates(id);
+      v = std::all_of(p.begin(), p.end(), [&](const Edge& e) { return Clean(e.child); });
+    }
+    clean_[id] = v;
+    return v;
+  }
+
+  /// 主線: 各節で、Clean が節と同じ子のうち主線の鍵が最小の手（Rust `designated_main_line` の 2）
+  std::vector<Move> Walk(int root) {
+    std::vector<Move> pv;
+    int cur = root;
+    std::vector<bool> walked(nodes_.size(), false);
+    while (!walked[cur]) {
+      walked[cur] = true;
+      if (nodes_[cur].leaf) {
+        break;
+      }
+      const bool want = Clean(cur);
+      const auto edges = Region(cur);
+      const Edge* best = nullptr;
+      for (const auto& e : edges) {
+        if (Clean(e.child) != want) {
+          continue;
+        }
+        if (best == nullptr || MainLineKey(e.usi) < MainLineKey(best->usi)) {
+          best = &e;
+        }
+      }
+      if (best == nullptr) {
+        break;
+      }
+      pv.push_back(best->move);
+      cur = best->child;
+    }
+    return pv;
+  }
+
+ private:
+  /// 予算を超えたときの手順: 攻方は主線の鍵が最小の正しい手、玉方は L(m) の USI が最小の応手
+  std::vector<Move> Greedy(Node& n, int len) {
+    std::vector<Move> pv;
+    int left = len;
+    while (!abort_) {
+      if (!n.IsOrNode() && MovePicker{n}.empty()) {
+        break;
+      }
+      if (left <= 0) {
+        abort_ = true;
+        break;
+      }
+      std::vector<std::pair<std::string, Move>> cand = n.IsOrNode() ? Correct(n, left) : Longest(n, left);
+      if (abort_ || cand.empty()) {
+        abort_ = true;
+        break;
+      }
+      auto best = cand.front();
+      if (n.IsOrNode()) {
+        for (const auto& c : cand) {
+          if (MainLineKey(c.first) < MainLineKey(best.first)) {
+            best = c;
+          }
+        }
+      }
+      pv.push_back(best.second);
+      n.DoMove(best.second);
+      --left;
+    }
+    for (std::size_t i = 0; i < pv.size(); ++i) {
+      n.UndoMove();
+    }
+    return pv;
+  }
+
+  Oracle& oracle_;
+  std::size_t node_cap_;
+  bool abort_{false};
+  std::vector<BNode> nodes_;
+  std::map<std::pair<Key, int>, int> memo_;
+  std::unordered_map<int, bool> amari_;
+  std::unordered_map<int, bool> clean_;
+};
+}  // namespace rule_f1
+}  // namespace komori
+
+#endif  // KOMORI_RULE_F1_HPP_

@@ -134,8 +134,8 @@ TSUME's checker was run as a separate process: `tsume/reports/work/cert-emit/tar
   (TSUME's 110 KB).
 - More than 110 moves at a node is refused (error), not supported; no real position with more was found to test it.
 - Multi-thread search is untouched (certificates and exact limits are single-thread only).
-- Rule F: F2 only (`rulef=2`); F1 (capture-line pruning) is not implemented, so lengths can be longer than TSUME's
-  (see "Rule F: KomoringHeights has F2 only" below).
+- Rule F: `rulef=1` gives TSUME's classical rule F (F1 + F2) after the F2 search (see "Rule F classical" below);
+  its cost grows with the length (refuting "mate within L - 2" is a full-width bounded search).
 
 ## Measurements (2026-12-01 JST)
 
@@ -234,21 +234,31 @@ every certified mate entry of length M of 9 roots, the check is a mate at maxlen
 Certificates are not made with multipv (`"certificates need multipv=0"`). A root that mates in 1 lists its mates in 1
 like any other mate (`mateLen` 1, `lenMinimal` true); under ufz=allow a pawn-drop mate in 1 is listed (`endsPawnDrop`).
 
-### pv=canonical (deterministic main line) and listMoves
+### pv=canonical (TSUME's designated main line) and listMoves
 
 `tsume-batch pv=canonical [pvnodes=X]` or `"pv": "canonical"` in a question (default `kh`: KomoringHeights' own PV,
 described below). Only with `post=MinLength`, one thread, and only when the shortening finished (`mateLenMinimal`):
-the PV is rebuilt from the root over the same table. At an attack node with k plies left it takes the first check in
-USI byte order whose position mates within k - 1; at a defence node with k plies left the first reply in USI order
-whose position does not mate within k - 3 (a longest resistance; with k = 2 the first reply). Each test is a bounded
-KomoringHeights search (`KomoringHeights::ProveWithin`, the 1-ply mate routine is not consulted). Under rulef=2 the
-futile drops are not replies, so they are never chosen and a position whose only replies are futile ends the line.
-The answer carries `pvCanonical` (true when rebuilt) and `pvNodes` (nodes of the rebuild, budget `pvnodes`, default
-the question's `nodes`; they are not in `nodes`). If the rebuild runs out of budget or the length was not certified,
-KomoringHeights' PV is kept and `pvCanonical` is false. MultiPV entries are rebuilt the same way (per child). The
-rebuilt PV depends only on the position and the rule (each test is a proof or disproof at a bound), apart from a
-budget stop and KomoringHeights' path-dependent repetition handling. test_batch check 14 asks the engine, for 9 questions, that no USI-earlier check mates within the plies
-left and that every USI-earlier reply mates sooner.
+the PV is TSUME's **designated main line** (`docs/rules.md` "Designated main line", Rust `exact.rs`
+`designated_main_line`), built by `rule_f1.hpp` `MainLine` from bounded questions (`KomoringHeights::ProveWithin`,
+whose answers are exact under the batch's rule F, so the F2 oracle uses both proofs and disproofs; a repetition-based
+disproof is not used):
+
+- attack node with distance d: C(n) = the checks whose position mates within d - 1;
+- defence node with distance d: L(m) = the replies whose position does not mate within d - 3 (the longest), leaving out
+  rule-F useless replies (the futile drops of F2 are not replies under rulef=2; F1's flags only under rulef=1);
+- Amari (the attacker can mate at the minimum length and keep material at the end), P(m) = the replies of L(m) whose
+  child is not Amari (all of L(m) when every one is), Clean (rule C: an empty hand at the end);
+- at every node the child whose Clean equals the node's own, ties on the main-line key: the USI without `+`, then the
+  promotion before its non-promoting twin (`5c4d+` < `5c4d` < `5c4e`).
+
+The answer carries `pvCanonical` (true when built) and `pvNodes` (nodes of the build, budget `pvnodes`, default the
+question's `nodes`; they are not in `nodes`). The build reads the whole main-line region (every correct move and every
+longest reply), so long puzzles with many variations need more than the search itself (figA1b, 19 plies: about 64 M
+nodes). If the build runs out of budget or the length was not certified, KomoringHeights' PV is kept and
+`pvCanonical` is false. MultiPV entries are built the same way (per child). Under `rulef=2` the length is F2's, so on
+a puzzle where F1 shortens the mate (or flags a drop of L(m) useless) the line can differ from the catalog's; use
+`rulef=1` for the catalog's lengths and lines. test_batch check 14 asks the engine, for 9 questions, that every chosen
+check mates in the plies left and that no reply resists longer than the chosen one, and checks two Rust main lines.
 
 `"listMoves": true` in a question adds `rootMoves`: the root's moves as KomoringHeights generates them (MovePicker,
 USI order; checks at an attack root, replies at a defence root, futile drops removed under rulef=2).
@@ -279,24 +289,65 @@ Not changed here; this is what KomoringHeights 1.1.0 does. Rule C on the main li
   is the hand of KomoringHeights' chosen line, which can differ from TSUME's designated main line when several
   longest replies exist.
 
-### Rule F: KomoringHeights has F2 only (differs from TSUME's rules.md rule F)
+### Rule F classical: `rulef=1` (F1 + F2, owner 2026-12-01)
 
-TSUME's rule F (`docs/rules.md`, PIPELINE_VERSION 0.10.0 / 0.11.0, "classical") is F1 + F2. KomoringHeights' `rulef=2`
-is F2 alone: a drop is removed only at a defence node whose every legal reply is an interposition drop on the line of a
-single sliding checker (and then only when the recapture chain is futile). **F1 is not implemented**: at a defence
-node that also has a king move, a capture of the checker or a board-move interposition, an interposition drop r is a
-useless 無駄合 in TSUME when the position E after the checker's capture of r mates within dist_other(D) (the longest
-distance of the other replies); KomoringHeights searches r as a normal reply and counts its plies. Consequences:
+`rulef=1` (batch argument or the question's `"rulef": 1`) gives TSUME's rule F "classical" (`docs/rules.md`, F1 + F2,
+"The ply bound counts rule-F plies") for mate lengths and the main line. `rulef=0` and `rulef=2` are unchanged
+(byte-identical answers). The implementation is a port of TSUME's Rust solver (`tools/tsume-solver`, khj worktree):
+`solver.rs` `oracle` / `oracle_attack` / `oracle_defense` / `oracle_credit_line` / `oracle_witness` /
+`oracle_capture`, `construct.rs` (lengths and the solution graph from bounded questions) and `exact.rs`
+`designated_main_line` (Amari / Clean / P(m), `main_line_key`). It is in `source/engine/user-engine/rule_f1.hpp`
+(header-only, unit-tested without the engine) and `KomoringHeights::RuleF1Solve`.
 
-- Verdicts do not change (rule F changes lengths only).
-- KomoringHeights' shortest length can be longer than TSUME's rule-F length, never shorter (measured below). Every
-  length-based use is affected: matePly, the main line, the uchifuzume route length and gap, the 回避 test
-  ("relaxed mate within the plies left"), and rule C read at the end of the line.
-- Example: `pBk6/5G3/S3L4/1+p7/2G6/2L6/9/9/9 b P2rb2g3s4n2l15p 1`, TSUME 11 plies; KomoringHeights rulef=2 15 plies,
-  PV `7e8d N*7e 7f7e N*7d 7e7d ...` (two interposition drops at nodes where the king can also move).
-- Not implemented here: F1 needs dist_other(D), an exact distance, inside a bounded proof (TSUME uses a credit
-  oracle, rules.md "The credit oracle"); in KomoringHeights' df-pn it is a change to the AND-node semantics, not a
-  move filter. Owner decision needed (see TSUME's reports/work/kh-fork-1130/ufz-multipv/README.md).
+How a question runs under `rulef=1`:
+
+1. KomoringHeights' df-pn searches as under `rulef=2` (F2 only; the df-pn is not changed). Its verdict is the answer's
+   verdict: rule F never changes whether a position is mate.
+2. After a proof of length L (or, with `maxlen=M`, after an F2 "not within M"), the credit oracle answers "mate within
+   b rule-F plies?" (yes / no / unknown) and the length is the smallest b of the root's parity that is yes, asked from
+   b = 1 (or 0) upwards, as Rust's `distance`. F2 mate within L implies F mate within L, so b <= L. With `maxlen`, an
+   F2 "notWithin M" becomes "mate" when F mates within M.
+3. The main line is built from the same questions, as Rust's `construct.rs` + `designated_main_line`: correct moves
+   C(n) (checks whose child mates within d - 1), at a defence node the longest replies L(m) that are not useless (a
+   drop at a credit line is useless when a capture form's E mates within dist_other, the exact longest other reply),
+   Amari, P(m), Clean, and the walk that keeps the child whose Clean equals the node's, ties on the main-line key
+   (USI without '+', the promotion before its non-promoting twin).
+
+The oracle (Rust `Solver::oracle`): attack node: no at b = 0, else yes iff some check's child mates within b - 1;
+defence node: KomoringHeights' MovePicker replies (F2 has removed the futile drops of an all-drop node); none: mate;
+b = 0: no; a credit line (one sliding checker with empty squares between, replies with both drops and other replies):
+every other reply's child within b - 1 (b >= 2), and every drop r is useless (`E_r` after a capture form, non-promoting
+first, mates within q = b rounded down to even, and some other reply's child does not mate within q - 2) or its child
+mates within b - 1; any other defence node: every reply's child within b - 1.
+
+- **Termination**: every edge lowers the bound except the credit edge into E_r (asked at q <= b), which removes the
+  dropped piece from the defender's hand, so (bound, defender hand) decreases lexicographically (rules.md, "The credit
+  oracle"). The oracle has no repetition handling, like Rust's: a bounded question cannot loop.
+- **Soundness**: the table keeps per position the smallest bound proven mate and the largest bound proven not mate
+  (monotone in the bound, rules.md); unknown is never stored. Two shortcuts answer only "yes": the transposition
+  table's F2 proof within b, and a bounded F2 df-pn (`ProveWithin`, b >= 7, at most 1,000 nodes a call); both are
+  sound because F2 mate within b implies F mate within b. Move ordering uses the table's F2 results and changes cost
+  only. Under `rulef=1` the F2 futility test is memoised per position (full key, hands included; cleared per
+  question).
+- **Budget**: the oracle, its shortcuts and the main-line build share `pvnodes` (default: the question's `nodes`),
+  counted like KomoringHeights' nodes. When it runs out before the length is settled, the answer keeps KomoringHeights'
+  F2 length and PV with `mateLenMinimal: false`, `pvCanonical: false`; when the length is settled but the graph is too
+  large (200,000 nodes), the PV is a greedy walk (`pvCanonical: false`). `pvNodes` reports the F1 work.
+- Output under `rulef=1`: `mateLenMinimal` (the F length is proven minimal), `pvCanonical`, `pvNodes` always; MultiPV
+  entries carry their F length, `lenMinimal` and `pvCanonical`. `threads` must be 1. Certificates are refused (as for
+  `rulef=2`).
+
+Differences from Rust and from rules.md, as far as known:
+
+- Rust's df-pn prober (`cdfpn.rs`) answers the bounded questions; here a depth-first oracle with KomoringHeights'
+  shortcuts does. Verdicts are the same (both are the credit oracle's); only cost and which budget-limited answers
+  are unknown differ.
+- Rust's pure-mate dominance table is not ported (cost only).
+- KomoringHeights' F2 drops a futile drop by `rule_f::IsFutileDrop` (recapture from generated legal moves); the same
+  definition as Rust's `Futility`. No other difference from rules.md rule F is known; the parity below found none.
+
+Example: `pBk6/5G3/S3L4/1+p7/2G6/2L6/9/9/9 b P2rb2g3s4n2l15p 1`: `rulef=2` 15 plies; `rulef=1` 11 plies,
+`7e8d 7a8a 9c8b+ 8a8b 7f7c+ 8b7a P*7b 7a8a P*8b 8a9b 7c8c` (TSUME's main line), about 3.5 M nodes.
 
 ### Parity against TSUME's Rust solver (`tsume-tools/parity_rust.py`, 2026-12-01)
 

@@ -33,14 +33,20 @@ Checks
      position after that check (verdict, nodes, PV, MinLength length); twins (m and m+ both mate) name each other;
      hand / komaAmari at the end of the PV; stop "multipv" after N mates, "budget" when multipvnodes runs out;
      an AND root and cert=1 are errors; a pawn-drop mate in 1 is listed under ufz=allow.
- 14. pv=canonical (with post=MinLength, rulef=2): the PV is rebuilt by USI order. Checked by asking the engine: at
-     every attack node of the PV no check before the chosen one in USI order mates within the plies left, and at
-     every defence node every reply before the chosen one in USI order mates in fewer plies than the chosen one.
-     The length equals the plain answer's. A length the budget left uncertified keeps KomoringHeights' PV
-     (pvCanonical false).
+ 14. pv=canonical (with post=MinLength, rulef=2): the PV is TSUME's designated main line (docs/rules.md, Rust
+     designated_main_line: C(n), L(m), Amari / P(m), Clean, main-line key). Checked by asking the engine: at every
+     attack node of the PV the chosen check mates in the plies left, and at every defence node no reply mates in more
+     plies than the chosen one; two rows reproduce the Rust main line exactly (an effective interposition the old
+     USI-first walk did not take). The length equals the plain answer's. A length the budget left uncertified keeps
+     KomoringHeights' PV (pvCanonical false).
  15. maxlen=L counts plies from the question's root, the root move included: a plain question answers "mate" within L
      or "notWithin"; with multipv every check is answered within L (the check included) and each mate entry of
      length M is listed as a mate at L = M and under "notWithin" at L = M - 1. multipv "all" has no cap.
+ 16. rulef=1 (rule F classical = F1 + F2, rule_f1.hpp): the mate lengths and main lines of TSUME's Rust solver on
+     its own fixtures (credit.rs EXAMPLE_1/2/3, the defender root, SHORTENED_7_TO_5, two effective interpositions,
+     the owner's 15 -> 11 example), maxlen under F (11: mate although F2 needs 15; 9: notWithin), the MultiPV entry
+     of the owner's first move, verdicts equal rulef=2 and lengths never longer on the questions of check 1, and
+     threads=2 refused.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -217,14 +223,14 @@ def main():
     print(f'8. threads=2: contradictions {contra}, certificates refused {refused}', 'ok' if ok else 'FAIL')
     fails += not ok
     # 9. input errors: bad arguments stop the batch with a message; bad lines answer "error" and the batch goes on
-    _, text = run_batch(binary, ['{"id": 1, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}'], hash_mb, 'rulef=1', expect=0)
-    arg_ok = 'rulef must be 0 or 2' in text
+    _, text = run_batch(binary, ['{"id": 1, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}'], hash_mb, 'rulef=3', expect=0)
+    arg_ok = 'rulef must be 0, 1 or 2' in text
     _, text2 = run_batch(binary, ['{"id": 1, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}'], hash_mb, 'nodes=abc', expect=0)
     arg_ok = arg_ok and 'bad tsume-batch argument' in text2
     lines = [r'{"id": "u", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1\uZZZZ"}',
              '{"id": "board", "sfen": "8k/9/9/9/9/9/9/9 b G 1"}',
              '{"id": "big", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "nodes": 99999999999999999999999}',
-             '{"id": "rulef", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "rulef": 1}',
+             '{"id": "rulef", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "rulef": 3}',
              '{"id": "ten", "sfen": "9/9/9/9/9/9/9/9/9/9/K b - 1"}',
              '{"id": "wrap", "sfen": "8k/9/9/9/9/9/9/9/9 b G 1", "nodes": 18446744073709551616}',
              '{"id": oops, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}',
@@ -386,7 +392,9 @@ def main():
                 {'id': 'twin', 'sfen': twin_sfen, 'nodes': 1000000}]
     canon_qs += [{**q, 'nodes': min(q['nodes'] or 2000000, 2000000)} for q in qs
                  if full_by[q['id']]['verdict'] == 'mate' and full_by[q['id']].get('rootOr')][:6]
-    cr = run_batch(binary, [json.dumps(q) for q in canon_qs], hash_mb, 'post=MinLength rulef=2 pv=canonical')
+    # the designated main line reads the whole main-line region (Amari / Clean): figA1b (19 plies) needs about 64 M
+    cr = run_batch(binary, [json.dumps(q) for q in canon_qs], hash_mb,
+                   'post=MinLength rulef=2 pv=canonical pvnodes=100000000')
     pr14 = run_batch(binary, [json.dumps(q) for q in canon_qs], hash_mb, 'post=MinLength rulef=2')
     probs14, asked = [], 0
     for q, c, p_ in zip(canon_qs, cr, pr14):
@@ -419,25 +427,30 @@ def main():
         dk = []
         for (qid, i, kind, chosen, left), m_ in zip(keys14, mres):
             asked += 1
-            for e in m_['mates']:
-                if e['move'] < chosen and e.get('mateLen', 10**9) <= left:
-                    probs14.append((qid, i, 'earlier check mates', e['move'], e.get('mateLen'), chosen))
-            # the defence node after the chosen check: replies before pv[i + 1] in USI order
+            entry = next((e for e in m_['mates'] if e['move'] == chosen), None)
+            if entry is None or entry.get('mateLen') != left:
+                probs14.append((qid, i, 'chosen check is not correct', chosen, entry and entry.get('mateLen'), left))
+            # the defence node after the chosen check: no reply resists longer than the chosen one
             if i + 1 < len(pv):
                 dk.append((qid, i + 1, pv[i + 1], left - 1))
         rk = [(qid, i, chosen, left, moves0 + pv[:i]) for (qid, i, chosen, left) in dk]
         for (qid, i, chosen, left, pre) in rk:
-            replies = legal_replies(binary, sfen0, pre, hash_mb)
-            smaller = [r_ for r_ in replies if r_ < chosen]
-            if not smaller:
+            replies = [r_ for r_ in legal_replies(binary, sfen0, pre, hash_mb) if r_ != chosen]
+            if not replies:
                 continue
             ans = run_batch(binary, [json.dumps({**base, 'id': r_, 'sfen': sfen0, 'moves': pre + [r_]})
-                                     for r_ in smaller], hash_mb, 'post=MinLength rulef=2')
-            asked += len(smaller)
-            for r_, a_ in zip(smaller, ans):
-                if a_['verdict'] != 'mate' or not a_.get('mateLenMinimal') or a_['mateLen'] >= left - 1:
-                    probs14.append((qid, i, 'earlier reply not shorter', r_, a_.get('verdict'), a_.get('mateLen'),
+                                     for r_ in replies], hash_mb, 'post=MinLength rulef=2')
+            asked += len(replies)
+            for r_, a_ in zip(replies, ans):
+                if a_['verdict'] != 'mate' or not a_.get('mateLenMinimal') or a_['mateLen'] > left - 1:
+                    probs14.append((qid, i, 'a reply resists longer', r_, a_.get('verdict'), a_.get('mateLen'),
                                     left - 1, chosen))
+    rust14 = [('eff', '9/2+B1+R4/9/6g2/6k2/9/5S3/9/9 b Grb2g3s4n4l18p 1', ['7b3f', '3e2d', '5b2b', 'B*2c', 'G*1d']),
+              ('eff2', '9/9/R8/9/1G1kp4/9/3G1R3/9/9 b P2b2g4s4n4l16p 1', ['9c6c', 'B*6d', 'P*6f', '6e5d', '4g4c+'])]
+    for (i_, sf_, ml_), a_ in zip(rust14, run_batch(binary, [json.dumps({'id': i_, 'sfen': sf_}) for i_, sf_, _ in
+                                                            rust14], hash_mb, 'post=MinLength rulef=2 pv=canonical')):
+        if a_.get('pv') != ml_ or not a_.get('pvCanonical'):
+            probs14.append((i_, 'Rust main line', a_.get('pv')))
     ok = not probs14
     print(f'14. pv=canonical: {len(canon_qs)} questions, {asked} alternatives asked, problems {probs14[:4]}',
           'ok' if ok else 'FAIL')
@@ -482,6 +495,56 @@ def main():
                 probs15.append((qid, mv, L, 'mate longer than maxlen', x['move'], x.get('mateLen')))
     ok = not probs15
     print(f'15. maxlen: {len(r15)} plain, {len(keys15)} bounded listings, problems {probs15[:4]}', 'ok' if ok else 'FAIL')
+    fails += not ok
+    # 16. rulef=1: rule F classical (F1 + F2)
+    probs16 = []
+    owner = 'pBk6/5G3/S3L4/1+p7/2G6/2L6/9/9/9 b P2rb2g3s4n2l15p 1'
+    owner_pv = ['7e8d', '7a8a', '9c8b+', '8a8b', '7f7c+', '8b7a', 'P*7b', '7a8a', 'P*8b', '8a9b', '7c8c']
+    f1cases = [
+        ('ex3', '6G1k/9/9/6N2/6+B2/9/9/9/9 b 2rb3g4s3n4l18p 1', ['3e4d', '1a1b', '4d2b']),
+        ('ex3def', '6G1k/9/9/5+BN2/9/9/9/9/9 w 2rb3g4s3n4l18p 1', ['1a1b', '4d2b']),
+        ('ex1', '4+B1k2/2+R6/9/9/3R5/9/9/9/9 b b4g4s4n4l18p 1', ['6e3e', '3a2a', '3e2e', '2a1a', '2e2b+']),
+        ('ex2', '4+B1k2/2+R6/9/9/9/9/9/9/3R5 b b4g4s4n4l18p 1', ['6i3i', '3a2a', '3i2i', '2a1a', '2i2b+']),
+        ('s75', '9/5+R3/9/7k1/5+S1B1/9/6G2/9/+B8 b 18p4l4n3s3gr 1', ['9i3c', '2d2e', '4b2b', '2e1d', '2b2c']),
+        ('eff', '9/2+B1+R4/9/6g2/6k2/9/5S3/9/9 b Grb2g3s4n4l18p 1', ['7b3f', '3e2d', '5b2b', 'B*2c', 'G*1d']),
+        ('eff2', '9/9/R8/9/1G1kp4/9/3G1R3/9/9 b P2b2g4s4n4l16p 1', ['9c6c', 'B*6d', 'P*6f', '6e5d', '4g4c+']),
+        ('owner', owner, owner_pv),
+    ]
+    r16 = run_batch(binary, [json.dumps({'id': i, 'sfen': sf}) for i, sf, _ in f1cases] +
+                    [json.dumps({'id': 'L11', 'sfen': owner, 'maxlen': 11}),
+                     json.dumps({'id': 'L9', 'sfen': owner, 'maxlen': 9}),
+                     json.dumps({'id': 'mpv', 'sfen': owner, 'multipv': 1})], hash_mb, 'post=MinLength rulef=1')
+    for (i, _, pv), r_ in zip(f1cases, r16):
+        if r_['verdict'] != 'mate' or r_.get('pv') != pv or r_.get('mateLen') != len(pv) or \
+                not r_.get('mateLenMinimal') or not r_.get('pvCanonical') or r_.get('rulef') != 1:
+            probs16.append((i, r_['verdict'], r_.get('mateLen'), r_.get('pv')))
+    l11, l9, mpv = r16[len(f1cases):]
+    if l11['verdict'] != 'mate' or l11.get('pv') != owner_pv:
+        probs16.append(('L11', l11['verdict'], l11.get('pv')))
+    if l9['verdict'] != 'notWithin':
+        probs16.append(('L9', l9['verdict']))
+    m0 = (mpv.get('mates') or [{}])[0]
+    if m0.get('move') != '7e8d' or m0.get('mateLen') != 11 or not m0.get('lenMinimal') or m0.get('pv') != owner_pv \
+            or not m0.get('pvCanonical'):
+        probs16.append(('mpv', m0))
+    # rulef=2 on the same position still says 15 (F1 is not F2)
+    f2 = run_batch(binary, [json.dumps({'id': 'f2', 'sfen': owner})], hash_mb, 'post=MinLength rulef=2')[0]
+    if f2.get('mateLen') != 15:
+        probs16.append(('rulef=2', f2.get('mateLen')))
+    qs16 = [{**q, 'nodes': 300000} for q in or_cases[:12]]
+    a2 = run_batch(binary, [json.dumps(q) for q in qs16], hash_mb, 'post=MinLength rulef=2')
+    a1 = run_batch(binary, [json.dumps(q) for q in qs16], hash_mb, 'post=MinLength rulef=1')
+    for x2, x1 in zip(a2, a1):
+        if 'mate' in (x2['verdict'], x1['verdict']) and 'nomate' in (x2['verdict'], x1['verdict']):
+            probs16.append(('verdict', x2['id'], x2['verdict'], x1['verdict']))
+        if x2.get('mateLenMinimal') and x1.get('mateLenMinimal') and x1['mateLen'] > x2['mateLen']:
+            probs16.append(('longer', x2['id'], x2['mateLen'], x1['mateLen']))
+    t2 = run_batch(binary, [json.dumps({'id': 't2', 'sfen': owner})], hash_mb, 'threads=2 rulef=1')[0]
+    if t2['verdict'] != 'error':
+        probs16.append(('threads=2', t2['verdict']))
+    ok = not probs16
+    print(f'16. rulef=1: {len(f1cases)} Rust fixtures, maxlen, multipv, {len(qs16)} verdict checks, problems '
+          f'{probs16[:4]}', 'ok' if ok else 'FAIL')
     fails += not ok
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)

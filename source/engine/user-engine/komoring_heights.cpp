@@ -543,67 +543,83 @@ SearchResult KomoringHeights::ProveWithin(Node& n, MateLen len) {
   return result;
 }
 
-std::pair<std::vector<Move>, bool> KomoringHeights::CanonicalMatePath(const Position& root,
-                                                                      bool is_root_or_node,
-                                                                      std::uint32_t len,
-                                                                      std::uint64_t extra_nodes) {
+namespace {
+/// F1 の近道で KomoringHeights の有界探索を使う最小の手数（これより小さい問いは oracle が自分で調べる方が速い）
+constexpr int kF1ShortcutMinBound = 7;
+/// 近道 1 回の KomoringHeights のノード数の上限（詰みが早く見つからなければ近道はあきらめる。答えは変わらない）
+constexpr std::uint64_t kF1ShortcutNodes = 1000;
+/// MainLine が組み立てる節の数の上限（超えたら、USI の順の貪欲な手順にする）
+constexpr std::size_t kF1GraphCap = 200000;
+}  // namespace
+
+rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
+                                             bool is_root_or_node,
+                                             int upper,
+                                             std::uint64_t extra_nodes,
+                                             std::uint64_t& nodes_out,
+                                             bool f1,
+                                             bool len_known) {
   auto& nn = const_cast<Position&>(root);
   Node n{nn, is_root_or_node};
-  const auto now = Threads.nodes_searched();
-  const auto limit = extra_nodes == 0 || now > std::numeric_limits<std::uint64_t>::max() - extra_nodes
+  // ノード数は KomoringHeights と同じ数え方（局面を進めた回数。oracle の局面も、近道の探索も、F2 の判定も入る）
+  const auto start = Threads.nodes_searched();
+  const auto limit = extra_nodes == 0 || start > std::numeric_limits<std::uint64_t>::max() - extra_nodes
                          ? std::numeric_limits<std::uint64_t>::max()
-                         : now + extra_nodes;
+                         : start + extra_nodes;
   monitor_.SetMoveLimit(limit);
   pv_search_ = true;
-  std::vector<Move> pv;
-  bool ok = true;
-  std::uint32_t left = len;
-  while (ok) {
-    std::vector<std::pair<std::string, Move>> moves;
-    for (const auto& m : MovePicker{n}) {
-      moves.emplace_back(USI::move(m.move), m.move);
-    }
-    std::sort(moves.begin(), moves.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    if (!n.IsOrNode() && moves.empty()) {
-      break;  // 詰み（RuleF2 なら、無駄合だけの局面も応手が無い）
-    }
-    if (left == 0 || moves.empty()) {
-      ok = false;  // 手数が尽きたのに詰んでいない、または攻方に王手が無い
-      break;
-    }
-    Move chosen = MOVE_NONE;
-    for (const auto& [usi, m] : moves) {
-      if (!n.IsOrNode() && left < 4) {
-        chosen = m;  // 残り 2 手: どの応手も 1 手で詰む（最長の抵抗）
-        break;
-      }
-      n.DoMove(m);
-      // 攻方: 子（玉方）が left - 1 手以内で詰むか。玉方: 子（攻方）が left - 3 手以内で詰まないか
-      const auto r = ProveWithin(n, MateLen{n.IsOrNode() ? left - 3 : left - 1});
-      n.UndoMove();
-      if (!r.IsFinal()) {
-        ok = false;  // 予算切れ: これより後の手を選ぶと USI の順の最初でなくなるかもしれない
-        break;
-      }
-      if (n.IsOrNode() ? r.Pn() == 0 : r.Dn() == 0) {
-        chosen = m;
-        break;
-      }
-    }
-    if (!ok || chosen == MOVE_NONE) {
-      ok = false;
-      break;
-    }
-    pv.push_back(chosen);
-    n.DoMove(chosen);
-    --left;
-  }
-  RollBack(n, pv);
+  rule_f1::Oracle oracle{
+      0,
+      // 近道: 置換表、または KomoringHeights の有界探索。
+      // f1: F2 で bound 手以内に詰むと分かれば F1 + F2 でも詰む（詰まないとは言えない）。小さな予算で、7 手以上だけ。
+      // f1 でない（pv=canonical、rulef=0 / 2）: oracle の問いは KomoringHeights の有界探索の問いそのもの。詰む・詰まない
+      // の両方を使う（千日手による不詰は経路に依るので使わない）
+      [this, limit, f1](Node& x, int bound) {
+        using rule_f1::Tri;
+        const MateLen len{static_cast<std::uint32_t>(bound)};
+        const auto query = tt_.BuildQuery(x);
+        const auto [disproven_len, proven_len] = query.FinalRange();
+        if (proven_len <= len) {
+          return Tri::kYes;
+        }
+        if (!f1) {
+          const auto r = ProveWithin(x, len);
+          if (r.Pn() == 0) {
+            return Tri::kYes;
+          }
+          if (r.Dn() == 0 && r.GetNodeState() == NodeState::kDisproven) {
+            return Tri::kNo;
+          }
+          return Tri::kUnknown;
+        }
+        // 小さい手数は oracle が自分で調べる。F2 で bound 手以内に詰まないと分かっていれば、探索しても詰みは出ない
+        if (bound < kF1ShortcutMinBound || len <= disproven_len) {
+          return Tri::kUnknown;
+        }
+        const auto now = Threads.nodes_searched();
+        monitor_.SetMoveLimit(std::min(limit, now + kF1ShortcutNodes));
+        const auto r = ProveWithin(x, len);
+        monitor_.SetMoveLimit(limit);
+        return r.IsFinal() && r.Pn() == 0 ? Tri::kYes : Tri::kUnknown;
+      },
+      [limit]() { return Threads.nodes_searched() >= limit; },
+      // 順の手がかり: 置換表にある F2 の結果（詰まない手数、詰む手数）
+      [this](Node& x, Move m) {
+        const auto query = tt_.BuildChildQuery(x, m);
+        const auto [disproven_len, proven_len] = query.FinalRange();
+        const auto clip = [](std::uint32_t v) {
+          return static_cast<int>(std::min<std::uint32_t>(v, static_cast<std::uint32_t>(kDepthMax) + 1));
+        };
+        const int d = disproven_len == kMinus1MateLen ? -1 : clip(disproven_len.Len());
+        const int p = clip(proven_len.Len());
+        return std::make_pair(d, p);
+      },
+      f1};
+  rule_f1::MainLine builder{oracle, kF1GraphCap};
+  auto result = builder.Solve(n, upper, len_known);
   pv_search_ = false;
-  if (!ok) {
-    pv.clear();
-  }
-  return {pv, ok};
+  nodes_out = Threads.nodes_searched() - start;
+  return result;
 }
 
 std::pair<Move, MateLen> KomoringHeights::GetBestMoveOrNode(Node& n, MateLen len, bool exact) {

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <vector>
 
+#include "rule_f1.hpp"
 #include "certificate.hpp"
 #include "engine_option.hpp"
 #include "expansion_stack.hpp"
@@ -78,6 +79,24 @@ class KomoringHeights {
   NodeState Search(const Position& n, bool is_root_or_node);
 
   /**
+   * @brief TSUME fork: 規約 F（F1 + F2、rulef=1）での詰み手数と主線、または pv=canonical の主線（rule_f1.hpp、docs/rules.md "Designated main line"）。Search() の直後に、同じスレッドから呼ぶ。
+   * @param n 現局面（Search() と同じ根）
+   * @param is_root_or_node `n` が OR node かどうか
+   * @param upper この手数以内の詰みを調べる（F2 の詰み手数、または maxlen）
+   * @param extra_nodes oracle の局面と、近道に使う KomoringHeights の有界探索のノードの合計の上限（0 は上限なし）
+   * @param nodes_out 使ったノード数（KomoringHeights の数え方）
+   * @param f1 規約 F の F1 を使うか（false: pv=canonical の主線を、MovePicker の応手のまま rulef=0 / 2 で作る）
+   * @param len_known upper が最短の手数と分かっている（手数を探さず、主線だけ作る）
+   */
+  rule_f1::Result RuleF1Solve(const Position& n,
+                              bool is_root_or_node,
+                              int upper,
+                              std::uint64_t extra_nodes,
+                              std::uint64_t& nodes_out,
+                              bool f1 = true,
+                              bool len_known = false);
+
+  /**
    * @brief TSUME fork: Search() の答えの証明書（不詰なら nm2、詰みなら m1）を作る。
    * @param n 現局面（Search() と同じ根）
    * @param is_root_or_node `n` が OR node かどうか
@@ -87,22 +106,6 @@ class KomoringHeights {
    * @param oracle_budget nm2 で、置換表に印の無い局面を KomoringHeights に聞くときの 1 回あたりのノード数
    * @pre Search() の直後に、同じスレッド（tl_thread_id == 0、1 スレッド）から呼ぶ
    */
-  /**
-   * @brief TSUME fork: 詰み手順を決定的に選び直す（主線）。Search() の直後に、同じスレッドから呼ぶ。
-   * @param n 現局面（Search() と同じ根）
-   * @param is_root_or_node `n` が OR node かどうか
-   * @param len 根からの詰み手数（最短と確かめたもの）
-   * @param extra_nodes この選び直しに使ってよい追加のノード数（0 は上限なし）
-   * @return 手順と、選び直しを終えたか。終えなければ手順は空
-   *
-   * 攻方の局面（残り k 手）では、USI の文字列の順で最初の「k - 1 手以内で詰む王手」を、玉方の局面（残り k 手）では、
-   * USI の順で最初の「k - 3 手以内では詰まない応手」（最長の抵抗）を選ぶ。どれも置換表の上の有界の探索で確かめる。
-   */
-  std::pair<std::vector<Move>, bool> CanonicalMatePath(const Position& n,
-                                                       bool is_root_or_node,
-                                                       std::uint32_t len,
-                                                       std::uint64_t extra_nodes);
-
   CertificateResult BuildCertificate(const Position& n,
                                      bool is_root_or_node,
                                      NodeState state,
@@ -164,7 +167,7 @@ class KomoringHeights {
    */
   std::vector<Move> GetMatePath(Node& n, MateLen len, bool exact = false);
 
-  /// TSUME fork: 局面 `n` を `len` 手以内の詰みかどうか、置換表の上で有界に探索する（CanonicalMatePath 用）
+  /// TSUME fork: 局面 `n` を `len` 手以内の詰みかどうか、置換表の上で有界に探索する（RuleF1Solve の近道）
   SearchResult ProveWithin(Node& n, MateLen len);
 
   /**
