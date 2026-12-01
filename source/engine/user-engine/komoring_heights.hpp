@@ -87,6 +87,22 @@ class KomoringHeights {
    * @param oracle_budget nm2 で、置換表に印の無い局面を KomoringHeights に聞くときの 1 回あたりのノード数
    * @pre Search() の直後に、同じスレッド（tl_thread_id == 0、1 スレッド）から呼ぶ
    */
+  /**
+   * @brief TSUME fork: 詰み手順を決定的に選び直す（主線）。Search() の直後に、同じスレッドから呼ぶ。
+   * @param n 現局面（Search() と同じ根）
+   * @param is_root_or_node `n` が OR node かどうか
+   * @param len 根からの詰み手数（最短と確かめたもの）
+   * @param extra_nodes この選び直しに使ってよい追加のノード数（0 は上限なし）
+   * @return 手順と、選び直しを終えたか。終えなければ手順は空
+   *
+   * 攻方の局面（残り k 手）では、USI の文字列の順で最初の「k - 1 手以内で詰む王手」を、玉方の局面（残り k 手）では、
+   * USI の順で最初の「k - 3 手以内では詰まない応手」（最長の抵抗）を選ぶ。どれも置換表の上の有界の探索で確かめる。
+   */
+  std::pair<std::vector<Move>, bool> CanonicalMatePath(const Position& n,
+                                                       bool is_root_or_node,
+                                                       std::uint32_t len,
+                                                       std::uint64_t extra_nodes);
+
   CertificateResult BuildCertificate(const Position& n,
                                      bool is_root_or_node,
                                      NodeState state,
@@ -147,6 +163,9 @@ class KomoringHeights {
    * @pre メインスレッドから呼び出すこと
    */
   std::vector<Move> GetMatePath(Node& n, MateLen len, bool exact = false);
+
+  /// TSUME fork: 局面 `n` を `len` 手以内の詰みかどうか、置換表の上で有界に探索する（CanonicalMatePath 用）
+  SearchResult ProveWithin(Node& n, MateLen len);
 
   /**
    * @brief OR node `n` における len 手以下詰めの最善手とそのときの詰み手数を取得する

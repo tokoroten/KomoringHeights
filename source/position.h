@@ -147,6 +147,11 @@ class Thread;
 // 平手の開始局面
 extern std::string SFEN_HIRATE;
 
+// TSUME fork: 打ち歩詰めを合法とする（緩めた規則、tsume-batch の ufz=allow）。既定 false（本来の規則）。
+// true のとき legal_drop() は常に true を返すので、歩を打つ手の合法性は二歩と行き所だけで決まる（攻方・玉方とも）。
+// 探索していない間にだけ書き換えること。
+extern bool g_pawn_drop_mate_legal;
+
 
 // setup moves("position"コマンドで設定される、現局面までの指し手)に沿った局面の状態を追跡するためのStateInfoのlist。
 // 千日手の判定のためにこれが必要。std::dequeを使っているのは、StateInfoがポインターを内包しているので、resizeに対して

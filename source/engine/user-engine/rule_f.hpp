@@ -11,9 +11,9 @@
  * - F2 applies to D only when D is interposable and every legal reply of D is a drop onto a square strictly between S
  *   and the king (no king move, no capture of the checker, no board-move interposition).
  * - A drop r onto Q is futile iff S can capture the dropped piece on Q (non-promoting form first, then promoting; a
- *   form counts only if it is legal and gives check; the promoting form needs the source or the destination in the
- *   promotion zone, which pseudo_legal_s / legal do not check) and the defence position E after that capture is
- *   futile-mated. The answer depends on the dropped piece (the capture puts it in the attacker's hand and changes the
+ *   form counts only if the legal move generator produces it (LEGAL_ALL: the promotion zone and the forced promotion
+ *   of a piece with no further move are the generator's) and it gives check) and the defence position E after that
+ *   capture is futile-mated. No cache: each drop is judged afresh. The answer depends on the dropped piece (the capture puts it in the attacker's hand and changes the
  *   defender's next drops), so each drop is judged on its own.
  * - E is futile-mated iff E has no legal reply, or F2 applies to E and every legal reply of E is futile.
  *
@@ -74,26 +74,30 @@ inline bool IsFutileDrop(Position& pos, Square s, Move r, int depth) {
   StateInfo si_drop;
   pos.do_move(r, si_drop);
   bool futile = false;
-  // 取る手: 不成を先に、次に成。合法で王手になるものだけ。
+  // 取る手: 合法手の生成器が出した手（LEGAL_ALL: 成・不成の両方、成れる升かどうか・行き所の無い駒の不成は生成器が
+  // 決める）から、s から q への手を選ぶ。不成を先に、次に成。王手になるものだけ。
+  // （以前は手を組み立てて pseudo_legal_s / legal で確かめていたが、どちらも成れる升かを確かめない。
+  //  Codex レビュー review-fi.md の 1）
+  const MoveList<LEGAL_ALL> replies(pos);
   for (const bool promote : {false, true}) {
-    const Piece pc = pos.piece_on(s);
-    Move c = promote ? make_move_promote(s, q, pc) : make_move(s, q, pc);
-    if (promote && !(type_of(pc) < GOLD && type_of(pc) != KING)) {
-      continue;  // 成れない駒（金・玉・成駒）
+    for (const auto& em : replies) {
+      const Move c = em.move;
+      if (is_drop(c) || from_sq(c) != s || to_sq(c) != q || is_promote(c) != promote) {
+        continue;
+      }
+      if (!pos.gives_check(c)) {
+        continue;
+      }
+      StateInfo si_cap;
+      pos.do_move(c, si_cap);
+      const bool mated = IsFutileMated(pos, depth + 1);
+      pos.undo_move(c);
+      if (mated) {
+        futile = true;
+        break;
+      }
     }
-    // 成れるのは移動元か移動先が敵陣のときだけ。pseudo_legal_s / legal はこれを確かめない（生成器の手が前提のため）
-    if (promote && !canPromote(pos.side_to_move(), s, q)) {
-      continue;
-    }
-    if (!pos.pseudo_legal_s<true>(c) || !pos.legal(c) || !pos.gives_check(c)) {
-      continue;
-    }
-    StateInfo si_cap;
-    pos.do_move(c, si_cap);
-    const bool mated = IsFutileMated(pos, depth + 1);
-    pos.undo_move(c);
-    if (mated) {
-      futile = true;
+    if (futile) {
       break;
     }
   }

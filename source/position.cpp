@@ -670,8 +670,14 @@ bool Position::is_mated() const
 //      指し手の合法性のテスト
 // ----------------------------------
 
+bool g_pawn_drop_mate_legal = false;
+
 bool Position::legal_drop(const Square to) const
 {
+	// TSUME fork: 打ち歩詰めを合法とする規則（g_pawn_drop_mate_legal）では、歩を打って詰んでもよい
+	if (g_pawn_drop_mate_legal)
+		return true;
+
 	const auto us = sideToMove;
 
 	// 打とうとする歩の利きに相手玉がいることは前提条件としてクリアしているはず。

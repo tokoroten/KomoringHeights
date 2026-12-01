@@ -25,6 +25,22 @@ Checks
  11. A 1 MB table (it fills up between GC checks) with node limits up to 1,000,000 finishes and reports "ttFull".
  10. Small budgets (1..200 nodes) never answer against the full search, and every mate PV is complete (replayed
      from the root to a mate). post=Full is accepted as MinLength; mateLenMinimal is reported with MinLength.
+ 12. ufz=allow (pawn-drop mate legal): a pawn-drop mate in 1 is found (the 1-ply mate routine has no pawn drops);
+     the question's "ufz" overrides the batch argument; on the questions of check 1 without an attacker king, a mate
+     under the real rule stays a mate and a no-mate under the relaxed rule stays a no-mate under the real rule
+     (relaxing only adds attacker moves); certificates are refused; answers carry "ufz" only when allowed.
+ 13. multipv=N: every root check is listed in USI order with a verdict; each entry equals a plain question on the
+     position after that check (verdict, nodes, PV, MinLength length); twins (m and m+ both mate) name each other;
+     hand / komaAmari at the end of the PV; stop "multipv" after N mates, "budget" when multipvnodes runs out;
+     an AND root and cert=1 are errors; a pawn-drop mate in 1 is listed under ufz=allow.
+ 14. pv=canonical (with post=MinLength, rulef=2): the PV is rebuilt by USI order. Checked by asking the engine: at
+     every attack node of the PV no check before the chosen one in USI order mates within the plies left, and at
+     every defence node every reply before the chosen one in USI order mates in fewer plies than the chosen one.
+     The length equals the plain answer's. A length the budget left uncertified keeps KomoringHeights' PV
+     (pvCanonical false).
+ 15. maxlen=L counts plies from the question's root, the root move included: a plain question answers "mate" within L
+     or "notWithin"; with multipv every check is answered within L (the check included) and each mate entry of
+     length M is listed as a mate at L = M and under "notWithin" at L = M - 1. multipv "all" has no cap.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -66,6 +82,14 @@ def run_lines(binary, command, text):
     p = subprocess.run(cmd, input=text, capture_output=True, text=True, creationflags=FLAGS,
                        env={**os.environ, 'MSYS_NO_PATHCONV': '1'})
     return p.stdout.splitlines()
+
+
+def legal_replies(binary, sfen, moves, hash_mb):
+    """The root's moves as KomoringHeights generates them ("listMoves": the MovePicker of the root, USI order; for a
+    defence root under rulef=2 the futile drops are removed)."""
+    out = run_batch(binary, [json.dumps({'id': 0, 'sfen': sfen, 'moves': moves, 'nodes': 1, 'listMoves': True})],
+                    hash_mb, 'rulef=2')
+    return out[0].get('rootMoves', [])
 
 
 def out1_sorted(out, qs):
@@ -254,6 +278,210 @@ def main():
     except subprocess.TimeoutExpired:
         ok = False
         print('11. 1 MB table: did not finish in 600 s FAIL')
+    fails += not ok
+    # 12. ufz=allow
+    ufz_sfen = '7pk/9/6S2/7N1/9/9/9/9/9 b BP2rb4g3s3n4l16p 1'
+    u = run_batch(binary, [json.dumps({'id': 'f', 'sfen': ufz_sfen}),
+                           json.dumps({'id': 'a', 'sfen': ufz_sfen, 'ufz': 'allow'}),
+                           json.dumps({'id': 'a2', 'sfen': ufz_sfen, 'ufz': True, 'cert': True}),
+                           json.dumps({'id': 'bad', 'sfen': ufz_sfen, 'ufz': 'maybe'})], hash_mb, 'post=MinLength')
+    ub = run_batch(binary, [json.dumps({'id': 'b', 'sfen': ufz_sfen}),
+                            json.dumps({'id': 'bf', 'sfen': ufz_sfen, 'ufz': 'forbid'})], hash_mb,
+                   'post=MinLength ufz=allow')
+    ok_one = (u[0]['verdict'] == 'mate' and u[0]['mateLen'] == 5 and 'ufz' not in u[0] and
+              u[1]['pv'] == ['P*1b'] and u[1]['mateLen'] == 1 and u[1]['ufz'] == 'allow' and
+              u[2]['cert']['reason'] == 'certificates need ufz=forbid' and u[3]['verdict'] == 'error' and
+              ub[0]['pv'] == ['P*1b'] and ub[1]['mateLen'] == 5 and 'ufz' not in ub[1])
+    no_king = [q for q, c in zip(qs, cases) if not c['attackerKing'] and q['id'] != 'kh2-7g7i']
+    ua = run_batch(binary, [json.dumps({**q, 'ufz': 'allow'}) for q in no_king], hash_mb)
+    mono = []
+    for q, a in zip(no_king, ua):
+        f = full_by[q['id']]
+        if f['verdict'] == 'mate' and a['verdict'] == 'nomate':
+            mono.append((q['id'], 'mate lost'))
+    ok = ok_one and not mono
+    print(f'12. ufz=allow: pawn-drop mate in 1 {u[1].get("pv")}, real rule {u[0].get("mateLen")} plies, override '
+          f'{ub[1].get("mateLen")}, monotone over {len(no_king)} questions {mono}', 'ok' if ok else 'FAIL')
+    fails += not ok
+    # 13. multipv
+    twin_sfen = '8k/6G2/8P/7N1/9/9/9/9/9 b 2r2b3g4s3n4l17p 1'
+    mq = [{'id': 'ufz-f', 'sfen': ufz_sfen, 'nodes': 1000000},
+          {'id': 'ufz-a', 'sfen': ufz_sfen, 'nodes': 1000000, 'ufz': 'allow'},
+          {'id': 'twin', 'sfen': twin_sfen, 'nodes': 1000000},
+          {'id': 'one', 'sfen': twin_sfen, 'nodes': 1000000, 'multipv': 1},
+          {'id': 'budget', 'sfen': ufz_sfen, 'nodes': 1000000, 'multipvNodes': 3000},
+          {'id': 'and-root', 'sfen': '8k/9/8R/9/9/9/9/9/K8 w - 1', 'nodes': 1000},
+          {'id': 'cert', 'sfen': ufz_sfen, 'cert': True}]
+    or_cases = [q for q in qs if q['id'] != 'kh2-7g7i'][:12]
+    mq += [{**q, 'id': 'c-' + q['id'], 'nodes': min(q['nodes'] or 300000, 300000)} for q in or_cases]
+    mr = run_batch(binary, [json.dumps(q) for q in mq], hash_mb, 'post=MinLength multipv=10')
+    m = {r['id']: r for r in mr}
+    def names(r, key):
+        return [e['move'] if isinstance(e, dict) else e for e in r.get(key, [])]
+    probs = []
+    f = m['ufz-f']
+    if names(f, 'mates') != ['B*2b'] or f['mates'][0]['mateLen'] != 5 or not f['mates'][0]['lenMinimal'] or \
+            f['stop'] != 'all' or f['checks'] != 4 or f['verdict'] != 'mate':
+        probs.append(('ufz-f', f))
+    a = m['ufz-a']
+    pd = [e for e in a['mates'] if e['move'] == 'P*1b']
+    if a['checks'] != 5 or not pd or pd[0]['mateLen'] != 1 or not pd[0]['endsPawnDrop'] or pd[0]['hand'] != 'B' or \
+            not pd[0]['komaAmari'] or not pd[0]['lenMinimal'] or a.get('ufz') != 'allow':
+        probs.append(('ufz-a', a))
+    t = {e['move']: e for e in m['twin']['mates']}
+    if t.get('1c1b', {}).get('twin') != '1c1b+' or t.get('1c1b+', {}).get('twin') != '1c1b' or \
+            t['1c1b']['mateLen'] != 1 or t['1c1b']['hand'] != '-' or t['1c1b']['komaAmari']:
+        probs.append(('twin', m['twin']))
+    o = m['one']
+    if o['stop'] != 'multipv' or len(o['mates']) != 1 or not o['unsearched']:
+        probs.append(('one', o))
+    if m['budget']['stop'] != 'budget' or m['budget']['nodes'] < 3000:
+        probs.append(('budget', m['budget']))
+    if m['and-root']['verdict'] != 'error' or m['cert']['verdict'] != 'error':
+        probs.append(('errors', m['and-root'], m['cert']))
+    # each entry equals a plain question on the position after the check
+    plain, keys = [], []
+    for q in or_cases:
+        r = m['c-' + q['id']]
+        if not r.get('rootOr'):
+            continue
+        # every check once; each list in USI order; the unsearched checks come after the searched ones
+        searched = names(r, 'mates') + names(r, 'refuted') + names(r, 'unknown') + names(r, 'errors')
+        rest = names(r, 'unsearched')
+        lists = [names(r, k) for k in ('mates', 'refuted', 'unknown', 'unsearched')]
+        if len(set(searched + rest)) != r['checks'] or len(searched + rest) != r['checks'] or                 any(x != sorted(x) for x in lists) or (rest and searched and max(searched) > min(rest)):
+            probs.append(('order', r['id']))
+        for kind in ('mates', 'refuted', 'unknown'):
+            for e in r[kind]:
+                base = {k: v for k, v in q.items() if k not in ('id', 'position', 'sfen', 'moves')}
+                if 'position' in q:
+                    base['position'] = q['position'] + (' ' if ' moves ' in q['position'] else ' moves ') + e['move']
+                else:
+                    base['sfen'] = q['sfen']
+                    base['moves'] = q.get('moves', []) + [e['move']]
+                base['nodes'] = min(q['nodes'] or 300000, 300000)
+                base['id'] = len(plain)
+                plain.append(json.dumps(base))
+                keys.append((r['id'], kind, e))
+    pr = run_batch(binary, plain, hash_mb, 'post=MinLength') if plain else []
+    same = 0
+    for (rid, kind, e), p_ in zip(keys, pr):
+        want = {'mates': 'mate', 'refuted': 'nomate', 'unknown': 'unknown'}[kind]
+        ok_e = p_['verdict'] == want and p_['nodes'] == e['nodes']
+        if kind == 'mates':
+            ok_e = ok_e and p_.get('pv') == e['pv'][1:] and p_.get('mateLenMinimal') == e['lenMinimal'] and \
+                (('mateLen' in e) == ('mateLen' in p_)) and (e.get('mateLen', 0) == p_.get('mateLen', -1) + 1
+                                                          or 'mateLen' not in e)
+        if ok_e:
+            same += 1
+        else:
+            probs.append(('plain', rid, kind, e['move'], p_))
+    ok = not probs
+    print(f'13. multipv: {len(mq)} questions, entries equal to plain questions {same}/{len(keys)}, problems {probs[:4]}',
+          'ok' if ok else 'FAIL')
+    fails += not ok
+    # 14. pv=canonical
+    canon_qs = [{'id': 'f1', 'sfen': 'pBk6/5G3/S3L4/1+p7/2G6/2L6/9/9/9 b P2rb2g3s4n2l15p 1', 'nodes': 5000000},
+                {'id': 'ufz', 'sfen': ufz_sfen, 'nodes': 1000000},
+                {'id': 'twin', 'sfen': twin_sfen, 'nodes': 1000000}]
+    canon_qs += [{**q, 'nodes': min(q['nodes'] or 2000000, 2000000)} for q in qs
+                 if full_by[q['id']]['verdict'] == 'mate' and full_by[q['id']].get('rootOr')][:6]
+    cr = run_batch(binary, [json.dumps(q) for q in canon_qs], hash_mb, 'post=MinLength rulef=2 pv=canonical')
+    pr14 = run_batch(binary, [json.dumps(q) for q in canon_qs], hash_mb, 'post=MinLength rulef=2')
+    probs14, asked = [], 0
+    for q, c, p_ in zip(canon_qs, cr, pr14):
+        if c['verdict'] == 'mate' and not c.get('mateLenMinimal'):
+            # the shortening stopped at the budget: the PV is KomoringHeights' own and says so
+            if c.get('pvCanonical') is not False:
+                probs14.append((q['id'], 'uncertified length marked canonical'))
+            continue
+        if c['verdict'] != 'mate' or not c.get('pvCanonical'):
+            probs14.append((q['id'], 'not canonical', c.get('verdict'), c.get('pvCanonical')))
+            continue
+        if c['mateLen'] != p_['mateLen'] or not c['pvComplete']:
+            probs14.append((q['id'], 'length', c['mateLen'], p_['mateLen']))
+        pv = c['pv']
+        base = {k: v for k, v in q.items() if k not in ('id', 'position', 'sfen', 'moves')}
+        if 'position' in q:
+            parts = q['position'].split(' moves ')
+            sfen0 = parts[0][5:] if parts[0].startswith('sfen ') else parts[0]
+            moves0 = parts[1].split() if len(parts) > 1 else []
+        else:
+            sfen0, moves0 = q['sfen'], q.get('moves', [])
+        lines14, keys14 = [], []
+        for i in range(len(pv)):
+            left = len(pv) - i
+            if i % 2 == 0:
+                lines14.append(json.dumps({**base, 'id': f'{q["id"]}:{i}', 'sfen': sfen0, 'moves': moves0 + pv[:i],
+                                           'multipv': 999}))
+                keys14.append((q['id'], i, 'or', pv[i], left))
+        mres = run_batch(binary, lines14, hash_mb, 'post=MinLength rulef=2') if lines14 else []
+        dk = []
+        for (qid, i, kind, chosen, left), m_ in zip(keys14, mres):
+            asked += 1
+            for e in m_['mates']:
+                if e['move'] < chosen and e.get('mateLen', 10**9) <= left:
+                    probs14.append((qid, i, 'earlier check mates', e['move'], e.get('mateLen'), chosen))
+            # the defence node after the chosen check: replies before pv[i + 1] in USI order
+            if i + 1 < len(pv):
+                dk.append((qid, i + 1, pv[i + 1], left - 1))
+        rk = [(qid, i, chosen, left, moves0 + pv[:i]) for (qid, i, chosen, left) in dk]
+        for (qid, i, chosen, left, pre) in rk:
+            replies = legal_replies(binary, sfen0, pre, hash_mb)
+            smaller = [r_ for r_ in replies if r_ < chosen]
+            if not smaller:
+                continue
+            ans = run_batch(binary, [json.dumps({**base, 'id': r_, 'sfen': sfen0, 'moves': pre + [r_]})
+                                     for r_ in smaller], hash_mb, 'post=MinLength rulef=2')
+            asked += len(smaller)
+            for r_, a_ in zip(smaller, ans):
+                if a_['verdict'] != 'mate' or not a_.get('mateLenMinimal') or a_['mateLen'] >= left - 1:
+                    probs14.append((qid, i, 'earlier reply not shorter', r_, a_.get('verdict'), a_.get('mateLen'),
+                                    left - 1, chosen))
+    ok = not probs14
+    print(f'14. pv=canonical: {len(canon_qs)} questions, {asked} alternatives asked, problems {probs14[:4]}',
+          'ok' if ok else 'FAIL')
+    fails += not ok
+    # 15. maxlen
+    probs15 = []
+    r15 = run_batch(binary, [json.dumps({'id': f'L{L}', 'sfen': ufz_sfen, 'maxlen': L}) for L in (0, 4, 5, 6)] +
+                    [json.dumps({'id': 'none', 'sfen': ufz_sfen})], hash_mb, 'post=MinLength rulef=2')
+    want = {'L0': 'notWithin', 'L4': 'notWithin', 'L5': 'mate', 'L6': 'mate', 'none': 'mate'}
+    for r_ in r15:
+        if r_['verdict'] != want[r_['id']] or (r_['id'] == 'none') == ('maxlen' in r_):
+            probs15.append(('plain', r_['id'], r_['verdict']))
+        if r_['verdict'] == 'mate' and r_['mateLen'] != 5:
+            probs15.append(('plain length', r_['id'], r_['mateLen']))
+    roots15 = [{'id': 'ufz', 'sfen': ufz_sfen, 'nodes': 1000000, 'ufz': 'allow'},
+               {'id': 'ufzf', 'sfen': ufz_sfen, 'nodes': 1000000},
+               {'id': 'twin', 'sfen': twin_sfen, 'nodes': 1000000}]
+    roots15 += [{**q, 'nodes': 300000} for q in or_cases[:6]]
+    base15 = run_batch(binary, [json.dumps({**q, 'multipv': 'all'}) for q in roots15], hash_mb,
+                       'post=MinLength rulef=2')
+    lines15, keys15 = [], []
+    for q, b_ in zip(roots15, base15):
+        if not b_.get('rootOr'):
+            continue  # a defence root: multipv answers an error (check 13)
+        if b_.get('multipv') != 'all' or b_.get('stop') != 'all' or b_.get('unsearched'):
+            probs15.append(('all', q['id'], b_.get('multipv'), b_.get('stop')))
+        for e in b_.get('mates', []):
+            if not e.get('lenMinimal'):
+                continue
+            for L in (e['mateLen'], e['mateLen'] - 1):
+                if L >= 1:
+                    lines15.append(json.dumps({**q, 'id': len(lines15), 'multipv': 'all', 'maxlen': L}))
+                    keys15.append((q['id'], e['move'], L, L == e['mateLen']))
+    a15 = run_batch(binary, lines15, hash_mb, 'post=MinLength rulef=2') if lines15 else []
+    for (qid, mv, L, within), r_ in zip(keys15, a15):
+        in_mates = mv in [x['move'] for x in r_['mates']]
+        in_not = mv in [x['move'] for x in r_.get('notWithin', [])]
+        if r_.get('maxlen') != L or (within and not in_mates) or (not within and not in_not):
+            probs15.append((qid, mv, L, within, in_mates, in_not))
+        for x in r_['mates']:
+            if x.get('mateLen', 0) > L:
+                probs15.append((qid, mv, L, 'mate longer than maxlen', x['move'], x.get('mateLen')))
+    ok = not probs15
+    print(f'15. maxlen: {len(r15)} plain, {len(keys15)} bounded listings, problems {probs15[:4]}', 'ok' if ok else 'FAIL')
     fails += not ok
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)
