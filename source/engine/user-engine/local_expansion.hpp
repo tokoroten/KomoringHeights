@@ -379,7 +379,13 @@ class LocalExpansion {
 
     const auto thphi = Phi(thpn, thdn, or_node_);
     const auto thdelta = Delta(thpn, thdn, or_node_);
-    const auto child_thphi = std::min(thphi, GetSecondPhi() + 1);
+    // TSUME fork: 1+ε 法（Pawlewicz & Lew 2007）。最善の子のしきい値を 2 番目の phi の (1 + ε) 倍まで伸ばし、
+    // 兄弟と行き来するたびに同じ局面を展開し直すのを減らす。ε = 1/4（2026-12-02、ε = 1/8・1/4・1/2 をサイクルセットで
+    // 比べて採用。判定は変えない。TSUME reports/work/kh-fork-1130/eps）
+    const PnDn second_phi = GetSecondPhi();
+    const PnDn widened = second_phi >= kInfinitePnDn ? kInfinitePnDn
+                                                     : std::min<PnDn>(kInfinitePnDn, second_phi + 1 + second_phi / 4);
+    const auto child_thphi = std::min(thphi, widened);
     const auto child_thdelta = NewThdeltaForBestMove(thdelta);
 
     if (or_node_) {

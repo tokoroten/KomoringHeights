@@ -4,10 +4,12 @@ Usage: python tsume-tools/test_batch.py <binary> [hash_mb]
   <binary> is a Windows exe, or docker:/src/build/linux-<name>/kh-tsume for the Linux build (image kh-build:jammy).
 
 Checks
-  1. tests/cases.jsonl (30 positions, 26 without an attacker king, 4 with both kings): verdict, node count and PV equal
-     the official KomoringHeights 1.1.0 binary (Threads 1, USI_Hash 1024, PostSearchLevel None, fresh process).
-  2. Exact node limit: budgets 1, 1000, 54321, 300000 on a 877,784-node question stop with verdict "unknown" and
-     nodes in [budget, budget + 64]; the same budget gives the same node count wherever it sits in the batch.
+  1. tests/cases.jsonl (30 positions, 26 without an attacker king, 4 with both kings): verdicts equal the official
+     KomoringHeights 1.1.0 binary (Threads 1, USI_Hash 1024, PostSearchLevel None, fresh process). Node counts and PVs
+     equalled 1.1.0 too until the fork took the 1+eps thresholds (2026-12-02); they are now only reported.
+  2. Exact node limit: budgets 1, 1000, 54321, 300000 on a 742,119-node question (877,784 before 1+eps) stop with
+     verdict "unknown" and nodes in [budget, budget + 64]; the same budget gives the same node count wherever it sits
+     in the batch.
   3. Order independence: the same questions in reverse order in another process give the same answers.
   4. Bad input (bad JSON, illegal move, missing sfen) gives verdict "error" and the batch goes on.
   6. The per-question table clear (only the entries used since the last question) gives the same answers as a fresh
@@ -397,12 +399,16 @@ def main():
         r = by_id[c['id']][0]
         ref = c['kh110']
         st = {'unknown': 'timeout'}.get(r['verdict'], r['verdict'])
-        ok = st == ref['status'] and r['nodes'] == ref['nodes'] and r.get('pv', []) == ref['pv']
+        # since the 1+eps thresholds (2026-12-02) node counts and PVs differ from 1.1.0 by design; verdicts must not
+        ok = st == ref['status']
         if not ok:
             fails += 1
             print('FAIL 1.1.0', c['id'], ref['status'], ref['nodes'], '->', r['verdict'], r['nodes'])
-    print(f'1. 1.1.0 reproduction: {len(cases) - fails}/{len(cases)} identical '
-          f'({sum(1 for c in cases if not c["attackerKing"])} without an attacker king)')
+    same_nodes = sum(1 for c in cases if by_id[c['id']][0]['nodes'] == c['kh110']['nodes'])
+    print(f'1. 1.1.0 verdicts: {len(cases) - fails}/{len(cases)} equal '
+          f'({sum(1 for c in cases if not c["attackerKing"])} without an attacker king); nodes '
+          f'{sum(c["kh110"]["nodes"] for c in cases):,} (1.1.0) -> {sum(by_id[c["id"]][0]["nodes"] for c in cases):,}, '
+          f'{same_nodes} rows with the same count')
     # 2. exact node limit
     f2 = 0
     for b in budgets:

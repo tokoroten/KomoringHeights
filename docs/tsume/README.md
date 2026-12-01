@@ -37,6 +37,8 @@ The docker image was made with `docker run` + `apt-get install -y --no-install-r
     equals the official 1.1.0 binary run (fresh process per question) on all 3,575: verdict, node count and PV
     (5 budget-outs compared by verdict only, since 1.1.0 stops at an approximate count).
   - The Windows build reproduces 1.1.0 on the 95-position sample and the 30 regression positions.
+  - These node-count and PV comparisons hold up to f6e995db. From the 1+eps thresholds (2026-12-02, below) on, only
+    verdicts are compared with 1.1.0.
   - Windows and Linux batch outputs are byte-identical apart from wall times.
 
 ## Batch mode (`tsume-batch`)
@@ -514,3 +516,18 @@ pvNodes) 1,231.6 M -> 1,189.3 M (-3.4 %), search nodes 1,035.8 M -> 1,009.5 M (-
 0.73 M -> 0.45 M, regionLongest 49 k -> 43 k, regionF1 280 k -> 274 k, ruleB and mainLine unchanged. Against the
 cleared baseline (ecf-base) -11.1 %. A worker needs one process (one table) instead of two. test_batch check 27 now
 asks its four questions with different post levels in one process.
+
+## 1+eps thresholds (2026-12-02)
+
+KomoringHeights gave the best child the threshold `min(thphi, second_phi + 1)`. On the 36 ruleB listing children
+that burn 20 M and stay unknown (TSUME `reports/work/kh-fork-1130/ruleb-unknown`), each distinct position was expanded
+4.6 times on average; table size (256 / 1024 / 4096 MB), rule F, ufz, repetitions and hand variants were not the
+cause. The fork now uses the 1+eps trick (Pawlewicz & Lew 2007): `min(thphi, second_phi + 1 + second_phi / 4)`.
+
+Measured as compile-time constants eps = 1/8, 1/4, 1/2 on the cycle set (148 rows, one-process driver, against the
+same build without eps): only 1/4 met the bar (PASS 128 -> 129, nothing newly failing; nodes (search + pvNodes)
+1,189.5 M -> 1,180.9 M, -0.72 %; 1/8 +0.61 % and 1/2 +2.33 %, each with one newly failing row). On the 2,403-row set
+(11 plies or fewer, MinLength, pv=canonical, 20 M): no verdict, certified-length or certification differences; nodes
+rulef 0 -1.46 % (median row ratio 0.970), rulef 2 +0.28 % (0.983). f1-testset-v2 gate (rulef=1): PASS with the same
+counts as before. The 36 children: settled at 200 M 21 -> 23, nodes of the 21 settled by both -12 %; still not
+within 20 M. Node counts and PVs no longer equal KomoringHeights 1.1.0, so test_batch check 1 compares verdicts only.
