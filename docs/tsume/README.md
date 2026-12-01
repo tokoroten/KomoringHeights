@@ -134,7 +134,8 @@ TSUME's checker was run as a separate process: `tsume/reports/work/cert-emit/tar
   (TSUME's 110 KB).
 - More than 110 moves at a node is refused (error), not supported; no real position with more was found to test it.
 - Multi-thread search is untouched (certificates and exact limits are single-thread only).
-- Rule F (classical futile interposition) mode: not started.
+- Rule F: F2 only (`rulef=2`); F1 (capture-line pruning) is not implemented, so lengths can be longer than TSUME's
+  (see "Rule F: KomoringHeights has F2 only" below).
 
 ## Measurements (2026-12-01 JST)
 
@@ -155,3 +156,167 @@ threads=1"), and results are not deterministic. The node limit is checked by thr
 threads stop at their next check, so a stopped search overshoots by a few nodes (at most 26 seen at 4 threads).
 On the 40 heaviest bench200 questions at 20 M nodes, 4 threads gave no verdict that contradicts 1 thread; 4 of the
 40 that 1 thread resolved were unknown with 4 threads at the same total budget (wall time 507 s -> 118 s).
+
+## ufz=allow, MultiPV listing and the rule F2 recapture (branch `tsume/ufz-multipv`, 2026-12-01)
+
+For TSUME's rule-B re-judge (owner 2026-12-01: KomoringHeights carries the re-judge, the uchifuzume marks and mate
+shortening). Every new option is off by default; with the defaults every answer is byte-identical to `tsume/cert`
+2f310445 apart from wall times (test_batch.py checks 1-11 unchanged).
+
+### Rule F2 recapture from generated moves
+
+`rule_f::IsFutileDrop` now takes the checker's recapture from `MoveList<LEGAL_ALL>` (source = checker square,
+destination = the drop square, non-promotion first, then promotion, only moves that give check). The legal move
+generator decides the promotion zone and forced promotions; the earlier code built the move by hand and needed an
+explicit `canPromote` test (review-fi.md item 1, fixed by hand in 1db22d7e). There is no cache: each drop is judged
+afresh (review item 2). The review's fixtures are unit tests: `RuleFTest.NoPromotionOutsideZone2`
+(`9/9/9/9/9/9/6BR1/5K3/7kL w r 1`) and `RuleFTest.DependsOnInterposedPiece` (`9/9/9/9/9/8R/9/9/6K1k w np 1`);
+`PawnDropMateTest.FutileRecaptureNeedsLegalPromotion` repeats the first under ufz=allow.
+
+### ufz=allow (pawn-drop mate legal)
+
+- `tsume-batch ufz=allow` or `"ufz": "allow"` / `true` in a question (the question wins); USI option
+  `PawnDropMateLegal` (default false) for the normal USI path. Answers carry `"ufz":"allow"` only when allowed.
+- Implementation: a global `g_pawn_drop_mate_legal` (position.h); `Position::legal_drop()` answers true under it. That
+  function is the only place YaneuraOu tests 打ち歩詰め (`legal_pawn_drop`, used by `pseudo_legal`, the check-drop
+  generator `GenerateCheckDropMoves<PAWN>` and the drop generator `generate_drops`), so a pawn drop is then legal
+  unless it is 二歩 or on the last rank, for both sides. A position with no legal reply after such a drop is mate
+  (KomoringHeights' AND node with an empty move list is proven).
+- The 1-ply mate routine (`Mate::mate_1ply`, mate1ply_without_effect.cpp) never returns a pawn drop (it tries rook,
+  lance, bishop, gold, silver, knight drops and board moves only). It is an accelerator: a pawn-drop mate in 1 is found
+  by the full search (test: `PawnDropMateTest.Mate1PlyHasNoPawnDrop`, test_batch check 12 / 13: `P*1b` mate in 1).
+- Hands: the proof/disproof hand code (hands.hpp `RemoveIfHandGivesOtherChecks`, `AddIfHandGivesOtherEvasions`,
+  typedefs.hpp `DoesHaveMatePossibility`) treats a pawn drop as possible whenever the square and 二歩 allow it; it
+  never assumes that a pawn drop is illegal because it would mate. Under both rules the legality of a pawn drop is a
+  function of the board alone (二歩, rank, and under the real rule the 打ち歩詰め test, which reads the board), so a
+  superior attacker hand / inferior defender hand keeps every proof and the hand dominance of the table stays sound.
+- The table is tagged with the rule: `RuleTag` = 2 (RuleF2) | 4 (PawnDropMateLegal); a change clears the table and a
+  saved table of the other rule is not loaded. tsume-batch clears the table for every question anyway.
+- Certificates need ufz=forbid (TSUME's checker forbids 打ち歩詰め): `"reason":"certificates need ufz=forbid"`.
+
+### multipv=N (listing of the root's checks)
+
+`tsume-batch multipv=N [multipvnodes=T]` or `"multipv": N, "multipvNodes": T` in a question. The root must be an attack
+node. The root's checks are KomoringHeights' own OR-node `MovePicker` (CHECKS_ALL then legality, so a board move and
+its promotion are two checks; pawn, bishop and rook non-promotions are generated), sorted by USI byte order, and
+searched in that order, each as a question of its own on the position after the check (an AND root, a cleared table,
+the question's `nodes` as its budget, capped by what is left of T; the batch's `post`, `rulef`, `ufz`). Each entry is
+therefore equal to a plain question on that child (verdict, nodes, PV, length), which test_batch check 13 verifies on
+every entry. The listing stops after N mates (`"stop":"multipv"`), when T is spent (`"stop":"budget"`), or after the
+last check (`"stop":"all"`).
+
+Answer: `verdict` (mate if a mate is listed, nomate if all checks were searched and refuted, else unknown),
+`multipv`, `rootOr`, `rootSfen`, `checks` (number of legal checks), `stop`, `nodes`, and
+
+- `mates`: `move`, `mateLen` (from the root, the check included; only with a complete PV), `lenMinimal` (post=MinLength
+  finished the shortening, or the check mates at once), `pvComplete`, `pv` (from the root), `hand` (the attacker's
+  hand where the PV ends, SFEN hand letters, uppercase for black, `-` if empty; with rulef=2 the futile drops at the
+  end are not played), `komaAmari` (hand not empty), `endsPawnDrop` (last PV move is a pawn drop: under ufz=allow a
+  打ち歩詰め of the real rule), `twin` (the other promotion form of the move, when it is listed as a mate too; no
+  merging is done here, TSUME's driver decides rule B's merged-twin exception from its own tree), `nodes`,
+  `depthCutoff`.
+- `refuted`, `unknown`: `move`, `nodes` (`depthCutoff` for unknown: a no-mate at the depth limit is not trusted).
+- `unsearched` (after the stop), `errors`.
+
+`multipv=all` (or `"multipv": "all"`) has no cap: every check is searched, so every check ends as mate, no-mate
+(any length) or unknown (budget or depth cutoff); the answer then says `"multipv":"all"`.
+
+**maxlen=L** (`"maxlen": L` in a question): L counts plies from the question's root position, **the root move
+included** (the same count as `mateLen`). A plain question answers `"mate"` (a mate within L, then shortened as
+usual) or `"notWithin"` (no mate within L; says nothing about longer mates). With multipv every check w is asked
+"does w mate within L plies, w included?": the position after w is searched with the bound L - 1; mates are listed
+under `mates`, checks without a mate within L under `notWithin` (no `refuted` then), and `verdict` is `notWithin`
+when every check was searched and none mates. L must be at least 1 with multipv. Inside KomoringHeights the bound is
+the initial `len` of `SearchMainLoop` (EngineOption `root_max_len`); without maxlen the loop is unchanged. test_batch
+check 15: `7pk/9/6S2/7N1/9/9/9/9/9 b BP2rb4g3s3n4l16p 1` (mate in 5) is notWithin at maxlen 4 and mate at 5; for
+every certified mate entry of length M of 9 roots, the check is a mate at maxlen M and under notWithin at M - 1.
+
+Certificates are not made with multipv (`"certificates need multipv=0"`). A root that mates in 1 lists its mates in 1
+like any other mate (`mateLen` 1, `lenMinimal` true); under ufz=allow a pawn-drop mate in 1 is listed (`endsPawnDrop`).
+
+### pv=canonical (deterministic main line) and listMoves
+
+`tsume-batch pv=canonical [pvnodes=X]` or `"pv": "canonical"` in a question (default `kh`: KomoringHeights' own PV,
+described below). Only with `post=MinLength`, one thread, and only when the shortening finished (`mateLenMinimal`):
+the PV is rebuilt from the root over the same table. At an attack node with k plies left it takes the first check in
+USI byte order whose position mates within k - 1; at a defence node with k plies left the first reply in USI order
+whose position does not mate within k - 3 (a longest resistance; with k = 2 the first reply). Each test is a bounded
+KomoringHeights search (`KomoringHeights::ProveWithin`, the 1-ply mate routine is not consulted). Under rulef=2 the
+futile drops are not replies, so they are never chosen and a position whose only replies are futile ends the line.
+The answer carries `pvCanonical` (true when rebuilt) and `pvNodes` (nodes of the rebuild, budget `pvnodes`, default
+the question's `nodes`; they are not in `nodes`). If the rebuild runs out of budget or the length was not certified,
+KomoringHeights' PV is kept and `pvCanonical` is false. MultiPV entries are rebuilt the same way (per child). The
+rebuilt PV depends only on the position and the rule (each test is a proof or disproof at a bound), apart from a
+budget stop and KomoringHeights' path-dependent repetition handling. test_batch check 14 asks the engine, for 9 questions, that no USI-earlier check mates within the plies
+left and that every USI-earlier reply mates sooner.
+
+`"listMoves": true` in a question adds `rootMoves`: the root's moves as KomoringHeights generates them (MovePicker,
+USI order; checks at an attack root, replies at a defence root, futile drops removed under rulef=2).
+
+### How KomoringHeights' own PV picks the defender's reply (pv=kh, the default)
+
+Not changed here; this is what KomoringHeights 1.1.0 does. Rule C on the main line depends on it, so use
+`pv=canonical` when the line is the main line.
+
+- **post=MinLength, when the shortening finished** (the PV is rebuilt by `GetMatePath(n, len, exact=true)`): at an AND
+  node with `len` plies left, `GetBestMoveAndNode` searches the node again at bound `len - 2` (a fresh local expansion
+  over the existing table, MultiPV 1) and takes the first child of `LocalExpansion::GetAllResults()`. That search
+  stops at the first reply it disproves within `len - 3` (a longest reply), and that reply sorts first. Which reply
+  that is follows KomoringHeights' best-first order: children sorted by `SearchResultComparer` for an AND node (dn,
+  then pn, a non-repetition disproof before a repetition one, then `Amount`, the search effort stored in the table),
+  then by the move-ordering value `MoveBriefEvaluation`, with `PortableSort` (libstdc++'s introsort, not stable) for
+  ties, and KomoringHeights' delayed moves (same-square drops searched one after another). So among the equal longest
+  replies the choice depends on the table's contents, not only on the position. At every OR node of the walk the
+  1-ply mate routine's move is taken first if there is one.
+- **post=None / UpperBound, or a shortening stopped by the budget** (`UpdateFinalPv` / `GetMatePath(.., exact=false)`):
+  at the root, `PvList::BestMoves()` (stable sort by `SearchResultComparer`: for an AND root the proven child with the
+  largest length bound first, then smaller `Amount`, ties in generation order); below the root,
+  `LookUpBestMoveAndNode` / `LookUpBestMove`: the reply whose table entry has the largest proven length bound, ties
+  to the smaller disproven length, then the first in `MovePicker` generation order (YaneuraOu's EVASIONS_ALL order:
+  king moves, captures and interpositions as the generator emits them, not USI order). The lengths here are table
+  bounds, so the reply need not be a longest one.
+- TSUME's main line (solver order, `docs/rules.md`) is therefore not reproduced: the hand at the end of the PV (rule C)
+  is the hand of KomoringHeights' chosen line, which can differ from TSUME's designated main line when several
+  longest replies exist.
+
+### Rule F: KomoringHeights has F2 only (differs from TSUME's rules.md rule F)
+
+TSUME's rule F (`docs/rules.md`, PIPELINE_VERSION 0.10.0 / 0.11.0, "classical") is F1 + F2. KomoringHeights' `rulef=2`
+is F2 alone: a drop is removed only at a defence node whose every legal reply is an interposition drop on the line of a
+single sliding checker (and then only when the recapture chain is futile). **F1 is not implemented**: at a defence
+node that also has a king move, a capture of the checker or a board-move interposition, an interposition drop r is a
+useless 無駄合 in TSUME when the position E after the checker's capture of r mates within dist_other(D) (the longest
+distance of the other replies); KomoringHeights searches r as a normal reply and counts its plies. Consequences:
+
+- Verdicts do not change (rule F changes lengths only).
+- KomoringHeights' shortest length can be longer than TSUME's rule-F length, never shorter (measured below). Every
+  length-based use is affected: matePly, the main line, the uchifuzume route length and gap, the 回避 test
+  ("relaxed mate within the plies left"), and rule C read at the end of the line.
+- Example: `pBk6/5G3/S3L4/1+p7/2G6/2L6/9/9/9 b P2rb2g3s4n2l15p 1`, TSUME 11 plies; KomoringHeights rulef=2 15 plies,
+  PV `7e8d N*7e 7f7e N*7d 7e7d ...` (two interposition drops at nodes where the king can also move).
+- Not implemented here: F1 needs dist_other(D), an exact distance, inside a bounded proof (TSUME uses a credit
+  oracle, rules.md "The credit oracle"); in KomoringHeights' df-pn it is a change to the AND-node semantics, not a
+  move filter. Owner decision needed (see TSUME's reports/work/kh-fork-1130/ufz-multipv/README.md).
+
+### Parity against TSUME's Rust solver (`tsume-tools/parity_rust.py`, 2026-12-01)
+
+Windows build of this branch, 256 MB, 1 thread, 4 processes. Rust records: bench200 `out-r6-main` (solver
+S-814e010, deep rule B) and the 394 uchifuzume fixtures re-run with the khj solver a94b0e0 (`solve --emit-uchifuzume`,
+deep rule B off; 392 solved, 2 unknown).
+
+- **Rule B, real rule** (`ruleb`, 715 attack nodes of the record main lines, multipv=999, rulef=0, 5 M nodes a check,
+  5,154 wrong checks of Rust): Rust mate / KH mate 93, Rust no-mate / KH no-mate 2,711, Rust no-mate / KH unknown 14,
+  **contradictions 0**. Rust skipped (row already yozume) 1,866: KH mate 451, no-mate 1,137, unknown 14. 351 checks
+  are not legal at the main-line node of their ply (Rust's list covers other nodes of the solution graph and records
+  no path), so they could not be compared. KH lists 3 mates that are neither in Rust's list nor the main-line move;
+  the one checked is a promotion twin (`3a2b` of `3a2b+`, Rust's merged twin).
+- **Uchifuzume, main line** (`ufz`, 392 rows, rulef=2, post=MinLength, 2 M nodes a check): 打開 (every pawn-drop mate
+  at each main-line attack node) **identical on 392 / 392**; the main-line flag (打開 or 回避 present) agrees on
+  389. 回避 moves identical on 351, moves and lengths on 344. Differences: 47 KH-only 回避 where KH's real-rule mate is
+  longer than the plies left (46 of them the main-line move itself), 24 Rust-only (16 KH relaxed length longer than
+  the plies left, 7 KH budget), 13 lengths where KH is longer, 0 where KH is shorter. All point the same way as
+  rule F1 (KH lengths longer), see above.
+- **Main line from the position** (`mainline`, rulef=2, post=MinLength, pv=canonical, 20 M nodes): fixtures 392 rows:
+  KH length = matePly on 356, KH longer on 36, shorter 0; of the 356, PV = record main line on 259 (first difference
+  at an attacker move 12, at a defender move 85). bench200 200 rows: length equal 175, KH longer 25, shorter 0; PV
+  equal 134 of 175 (attacker 9, defender 32). Every length was certified and every PV rebuilt.
