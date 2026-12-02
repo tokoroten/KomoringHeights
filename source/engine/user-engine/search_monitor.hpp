@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 
 #include "../../thread.h"
 #include "circular_array.hpp"
@@ -23,6 +24,12 @@ static_assert(kExecuteGcHashRate > 0 && kExecuteGcHashRate < 1.0,
 constexpr int kExecuteGcHashfullThreshold = std::max(static_cast<int>(1000 * kExecuteGcHashRate), 1);
 
 namespace detail {
+/// TSUME fork: 置換表を読む仕事の上限。探索局面数 1 あたり平均 kProbeStepsPerNode 歩（と最初の kProbeStepsFloor 歩）を
+/// 越えたら、局面数の予算が残っていても止める（予算切れと同じく unknown）。ふつうの探索は 1 局面あたり 10 歩ほどで、
+/// 同じ盤面の持ち駒違いが何百もある盤面がつながった表では 1 局面あたり数千歩になり、20M 局面に何時間もかかった
+/// （2026-12-03 の再判定の hang）。1 スレッドなら歩数は決まるので、答えは決定的なまま
+constexpr std::uint64_t kProbeStepsPerNode = 256;
+constexpr std::uint64_t kProbeStepsFloor = 256ULL * 1'000'000;
 /// HashfullCheck をスキップする回数の割合
 constexpr std::uint32_t kHashfullCheeckSkipRatio = 4096;
 /// HashfullCheck の周期を計算する
@@ -69,6 +76,8 @@ class SearchMonitor {
     print_alarm_.Start(pv_interval);
     stop_check_.Start(100);
     stop_.store(false, std::memory_order_release);
+    probe_base_ = tl_probe_steps;
+    probe_capped_ = false;
   }
 
   /**
@@ -147,7 +156,7 @@ class SearchMonitor {
       return true;
     } else if (exact_move_limit_) {
       // TSUME fork: 毎回ノード数を確かめる。時間では止めない（外からの stop だけは受ける）。
-      if (MoveCount() >= move_limit_ || Threads.stop) {
+      if (MoveCount() >= move_limit_ || Threads.stop || ProbeCapHit()) {
         stop_.store(true, std::memory_order_release);
         return true;
       }
@@ -158,8 +167,26 @@ class SearchMonitor {
 
     // stop_ かどうか改めて判定し直す
     const auto elapsed = Time.elapsed_from_ponderhit();
-    stop_.store(MoveCount() >= move_limit_ || elapsed >= time_limit_ || Threads.stop, std::memory_order_release);
+    stop_.store(MoveCount() >= move_limit_ || elapsed >= time_limit_ || Threads.stop || ProbeCapHit(),
+                std::memory_order_release);
     return stop_;
+  }
+
+  /// TSUME fork: この探索（NewSearch から）で、置換表を読む仕事の上限で止まったことがあるか（スレッド 0）
+  bool ProbeCapped() const { return probe_capped_; }
+
+  /// TSUME fork: 置換表を読んだ歩数が上限（kProbeStepsFloor + kProbeStepsPerNode * 探索局面数）を越えたか（スレッド 0 だけが呼ぶ）
+  bool ProbeCapHit() {
+    const std::uint64_t steps = tl_probe_steps - probe_base_;
+    if (steps <= detail::kProbeStepsFloor) {
+      return false;
+    }
+    const std::uint64_t nodes = MoveCount();
+    const bool hit = nodes < (std::numeric_limits<std::uint64_t>::max() - detail::kProbeStepsFloor) /
+                                 detail::kProbeStepsPerNode &&
+                     steps > detail::kProbeStepsFloor + detail::kProbeStepsPerNode * nodes;
+    probe_capped_ = probe_capped_ || hit;
+    return hit;
   }
 
   /// 今すぐ評価値を出力すべきかどうか。定期的に呼び出す必要がある。
@@ -195,6 +222,8 @@ class SearchMonitor {
   PeriodicAlarm print_alarm_;  ///< PV出力用のタイマー
   PeriodicAlarm stop_check_;   ///< 探索停止判断用のタイマー
 
+  std::uint64_t probe_base_{0};  ///< TSUME fork: NewSearch のときの tl_probe_steps（スレッド 0）
+  bool probe_capped_{false};     ///< TSUME fork: 置換表を読む仕事の上限で止まったか
   alignas(64) std::atomic<bool> stop_;  ///< 探索中止状態かどうか
   std::atomic<Depth> max_depth_;        ///< 最大探索深さ
 };

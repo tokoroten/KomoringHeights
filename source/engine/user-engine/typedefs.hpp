@@ -68,6 +68,10 @@ namespace detail {}  // namespace detail
 thread_local inline std::uint32_t tl_thread_id = 0;
 /// 自分は GC 担当スレッドかどうか
 thread_local inline bool tl_gc_thread = false;
+/// TSUME fork: このスレッドが置換表の循環領域を 1 つ進めた回数（`CircularEntryPointer::operator++`）。
+/// 同じ盤面の持ち駒違いのエントリは同じ位置から並ぶので、それが何百もある盤面がいくつもあると領域がつながり、
+/// 1 回の LookUp が数千のエントリを読む。局面数の予算では止まらない仕事なので、`SearchMonitor` がこれで止める
+thread_local inline std::uint64_t tl_probe_steps = 0;
 
 /**
  * @brief `T` 型の値を足し合わせる。ただし、計算結果が `T` 型で表現できない場合は上限値で丸める（符号なし型）

@@ -57,7 +57,8 @@ class CircularEntryPointer {
    * @brief ポインタを1つ進める
    * @return 新しいポインタ
    */
-  constexpr CircularEntryPointer& operator++() noexcept {
+  CircularEntryPointer& operator++() noexcept {
+    ++tl_probe_steps;  // TSUME fork: 表を読む仕事の量（SearchMonitor の上限）
     ++curr_ptr_;
     if (curr_ptr_ == end_ptr_) {
       curr_ptr_ = begin_ptr_;

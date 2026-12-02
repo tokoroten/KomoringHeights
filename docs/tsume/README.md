@@ -177,7 +177,8 @@ Answer: `verdict` (mate if a mate is listed, nomate if all checks were searched 
   打ち歩詰め of the real rule), `twin` (the other promotion form of the move, when it is listed as a mate too; no
   merging is done here, TSUME's driver decides rule B's merged-twin exception from its own tree), `nodes`,
   `depthCutoff`.
-- `refuted`, `unknown`: `move`, `nodes` (`depthCutoff` for unknown: a no-mate at the depth limit is not trusted).
+- `refuted`, `unknown`: `move`, `nodes` (`depthCutoff` for unknown: a no-mate at the depth limit is not trusted;
+  `probeCap`, see below).
 - `unsearched` (after the stop), `errors`.
 
 `multipv=all` (or `"multipv": "all"`) has no cap: every check is searched, so every check ends as mate, no-mate
@@ -587,3 +588,23 @@ byte-identical answers (apart from `ms` / `clearMs`: verdicts, PVs, lengths, `no
 The Windows replay also equals the driver's own run (per row, the same verdicts and node counts). The ISA level does
 not change node counts. The Mac build (Apple clang, arm64 NEON) gave the same verdicts and node counts as Windows on
 the 36 ruleB children at 200 M (TSUME `reports/work/kh-fork-1130/ruleb-unknown`).
+
+## Probe cap: a work bound besides the node budget (branch `tsume/hang-1203`, 2026-12-03)
+
+The KH re-judge's stage 1 on vast hit about 11 watchdog hangs in 4.2M rows (a 20M-node question past 1,800 s).
+Example: `9/9/9/3R5/3n5/4k4/4BR3/9/9 b BG3g4s3n4l18p 1` with `multipv: all`, `ufz: allow`, `rulef: 0`, hash 256 MB:
+the child after `G*4f` ran 2M nodes in 1.6 s, 4M in 113 s, and 20M not within 600 s. Cause: the regular table puts
+every entry of one board (any hand) at the same start index and probes linearly. The defender's large hand and the
+drop-and-capture lines (no rule F) give hundreds of hand variants on many boards; their runs merge, so although
+hashfull was only 11-14 % (no GC), a lookup read 419 entries on average and up to 3,609 (instrumented, 1.6M-3.2M
+nodes), about 11 lookups per node. The node budget counts `do_move` only, so the search never reached it in time.
+The in-sequence hangs (`ruleBReal` after earlier questions of the row with `keepTable`) are the same: the kept table
+already holds the long runs.
+
+Fix: `CircularEntryPointer::operator++` counts the steps of the calling thread (`tl_probe_steps`), and
+`SearchMonitor::ShouldStop` (thread 0) also stops when the steps since `NewSearch` exceed
+`kProbeStepsFloor + kProbeStepsPerNode * nodes` (256M + 256 per node; ordinary searches use about 10 per node).
+The stop is a budget stop: the answer is `unknown` and carries `"probeCap": true` (also on a MultiPV `unknown` /
+`mates` entry). With one thread the step count is deterministic, so the answer is too. The example child now stops
+at 2,159,417 nodes in 5.5 s. A search that never reaches the cap is unchanged (same nodes, verdict, PV). Test:
+test_batch check 29 (`TEST_BATCH_ONLY=probecap`).

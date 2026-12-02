@@ -21,7 +21,8 @@ Checks
      number overflow, rulef, post other than None / UpperBound / MinLength) answer "error".
  9b. Escaped keys are decoded ("mo\\u0076es" is "moves"); duplicate keys, bare ids other than numbers / true /
      false / null, 10-rank boards and 2^64 nodes are errors.
- 11. A 1 MB table (it fills up between GC checks) with node limits up to 1,000,000 finishes and reports "ttFull".
+ 11. A 1 MB table (it fills up between GC checks) with node limits up to 1,000,000 finishes and reports "ttFull"
+     (a question may stop on the probe cap of check 29 before its limit).
  10. Small budgets (1..200 nodes) never answer against the full search, and every mate PV is complete (replayed
      from the root to a mate); mateLenMinimal is reported with MinLength.
  12. ufz=allow (pawn-drop mate legal): a pawn-drop mate in 1 is found (the 1-ply mate routine has no pawn drops);
@@ -79,6 +80,12 @@ only them.
  28. keepTable within one rule (no clear by the rule tag) on the 13 positions of check 25 under rulef=2: maxlen 3, 9, 1,
      none, 5, 11, 3 in one process, and post MinLength / None alternating; verdicts and certified lengths equal the
      cleared table's.
+ 29. Probe cap (2026-12-03 re-judge hangs): the position after G*4f of a stage-1 rule-B row (rulef 0, ufz allow,
+     hash 256 MB, 20M nodes) has hundreds of same-board hand variants on many boards; their runs in the regular table
+     merge and one lookup read thousands of entries, so 4M nodes took 113 s and 20M did not finish in 600 s. It now
+     stops on the probe cap (verdict unknown, "probeCap": true, nodes below the budget), twice with the same node
+     count, and so does the entry G*4f of its parent's MultiPV question, whose other entries keep their verdicts.
+     TEST_BATCH_ONLY=probecap runs only this check.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -272,6 +279,32 @@ def keep_same_rule_check(binary, hash_mb):
     return int(not ok)
 
 
+def probe_cap_check(binary):
+    """Check 29: the probe cap stops a search whose table lookups read thousands of entries (hash 256 MB)."""
+    parent = '9/9/9/3R5/3n5/4k4/4BR3/9/9 b BG3g4s3n4l18p 1'
+    child = {'sfen': parent, 'moves': ['G*4f'], 'ufz': 'allow', 'rulef': 0, 'nodes': 20000000}
+    mpv = {'id': 'mpv', 'sfen': parent, 'multipv': 'all', 'ufz': 'allow', 'rulef': 0, 'nodes': 20000000}
+    out = run_batch(binary, [json.dumps({**child, 'id': 'a'}), json.dumps({**child, 'id': 'b'}), json.dumps(mpv)],
+                    256, timeout=1200)
+    a, b2, m = out
+    probs = []
+    for r in (a, b2):
+        if r['verdict'] != 'unknown' or not r.get('probeCap') or r['nodes'] >= 20000000:
+            probs.append((r['id'], r['verdict'], r.get('probeCap'), r['nodes']))
+    if a['nodes'] != b2['nodes']:
+        probs.append(('nodes differ', a['nodes'], b2['nodes']))
+    unk = {e['move']: e for e in m.get('unknown', [])}
+    if not unk.get('G*4f', {}).get('probeCap') or unk['G*4f']['nodes'] != a['nodes']:
+        probs.append(('mpv G*4f', unk.get('G*4f')))
+    mates = [e['move'] for e in m.get('mates', [])]
+    refuted = len(m.get('refuted', []))
+    if m['verdict'] != 'mate' or mates != ['B*4e'] or refuted != 11 or len(unk) != 1:
+        probs.append(('mpv', m['verdict'], mates, refuted, sorted(unk)))
+    ok = not probs
+    print(f'29. probe cap: nodes {a["nodes"]}, problems {probs[:4]}', 'ok' if ok else 'FAIL')
+    return int(not ok)
+
+
 def review_checks(binary, hash_mb):
     """Checks 19 - 24 (the Codex review of 2f310445..024bdab2)."""
     fails = 0
@@ -403,6 +436,10 @@ def out1_sorted(out, qs):
 def main():
     binary = sys.argv[1]
     hash_mb = int(sys.argv[2]) if len(sys.argv) > 2 else 1024
+    if os.environ.get('TEST_BATCH_ONLY') == 'probecap':
+        fails = probe_cap_check(binary)
+        print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
+        sys.exit(1 if fails else 0)
     if os.environ.get('TEST_BATCH_ONLY') == 'review':
         fails = review_checks(binary, hash_mb)
         print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
@@ -564,12 +601,15 @@ def main():
     tiny += [{**q, 'id': q['id'] + '-tiny', 'nodes': 300000} for q in qs[:10]]
     try:
         rt = run_batch(binary, [json.dumps(q) for q in tiny], 1, timeout=600)
-        stopped = all(r['verdict'] != 'unknown' or r['nodes'] >= next(q['nodes'] for q in tiny if q['id'] == r['id'])
-                      for r in rt)
+        # since the probe cap (check 29, 2026-12-03) a lookup on the full table reads the whole table, so a question
+        # may stop on the cap before its node limit ("probeCap": true)
+        stopped = all(r['verdict'] != 'unknown' or r.get('probeCap')
+                      or r['nodes'] >= next(q['nodes'] for q in tiny if q['id'] == r['id']) for r in rt)
+        capped = sum(bool(r.get('probeCap')) for r in rt)
         full = sum(r.get('ttFull', 0) for r in rt)
         ok = stopped and full > 0
-        print(f'11. 1 MB table: {len(rt)} answers within 600 s, all stopped at the limit or solved {stopped}, '
-              f'evictions (ttFull) {full}', 'ok' if ok else 'FAIL')
+        print(f'11. 1 MB table: {len(rt)} answers within 600 s, all stopped at the limit, the probe cap ({capped}) '
+              f'or solved {stopped}, evictions (ttFull) {full}', 'ok' if ok else 'FAIL')
     except subprocess.TimeoutExpired:
         ok = False
         print('11. 1 MB table: did not finish in 600 s FAIL')
@@ -863,6 +903,7 @@ def main():
     fails += f1_nomate_check(binary, hash_mb)
     fails += keep_table_check(binary, hash_mb)
     fails += keep_same_rule_check(binary, hash_mb)
+    fails += probe_cap_check(binary)
     fails += review_checks(binary, hash_mb)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)

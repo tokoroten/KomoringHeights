@@ -273,7 +273,9 @@ void Thread::search() {
 //                complete when every move is legal and it ends in mate, under rule F2 when rulef != 0), "mateLen" (mate
 //                with a complete PV only), "mateLenMinimal" ("post": "MinLength" only: true when the shortening finished, i.e.
 //                no budget stop and no depth cutoff), "depthCutoff" (true when the search reached the depth limit 4000;
-//                that cutoff counts as a repetition, so a nomate answer becomes "unknown"), "gc"/"gcRep" (GC calls of the
+//                that cutoff counts as a repetition, so a nomate answer becomes "unknown"), "probeCap" (only when true: the search
+//                stopped because it read too many table entries, kProbeStepsPerNode in search_monitor.hpp; the answer is
+//                then unknown like a budget stop; also on a multipv entry), "gc"/"gcRep" (GC calls of the
 //                regular / repetition table), "ttFull" (only when > 0: entries evicted because the regular table had no
 //                free slot, a sign that the hash is too small), "clearMs" (TT clear before the question), "ms" (wall
 //                time, not deterministic), "error".
@@ -621,6 +623,7 @@ struct MpvChild {
   komori::NodeState state{komori::NodeState::kUnknown};
   std::uint64_t nodes{0};
   bool depth_cutoff{false};
+  bool probe_cap{false};
   bool overflow{false};
   bool min_certified{false};
   std::vector<Move> pv;  ///< 子の局面からの詰み手順（根の手は含まない）
@@ -675,6 +678,7 @@ MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes
   out.total_nodes = Threads.nodes_searched();
   out.nodes = out.total_nodes - g_canon_nodes - g_f1_kh_nodes;
   out.depth_cutoff = komori::g_depth_cutoff.load();
+  out.probe_cap = g_searcher.ProbeCapped();
   g_table_after_cutoff = g_table_after_cutoff || out.depth_cutoff;
   out.overflow = komori::g_move_overflow.load();
   out.min_certified = g_searcher.MinLengthCertified();
@@ -908,6 +912,9 @@ std::string RunMultiPv(Position& pos,
     if (mt.child.depth_cutoff) {
       os << ",\"depthCutoff\":true";
     }
+    if (mt.child.probe_cap) {
+      os << ",\"probeCap\":true";
+    }
     os << "}";
   }
   os << "],\"refuted\":[";
@@ -930,6 +937,9 @@ std::string RunMultiPv(Position& pos,
        << ",\"nodes\":" << unknown[k].second.nodes;
     if (unknown[k].second.depth_cutoff) {
       os << ",\"depthCutoff\":true";
+    }
+    if (unknown[k].second.probe_cap) {
+      os << ",\"probeCap\":true";
     }
     os << "}";
   }
@@ -1295,6 +1305,10 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     }
     if (depth_cutoff) {
       os << ",\"depthCutoff\":true";
+    }
+    if (g_searcher.ProbeCapped()) {
+      // 置換表を読む仕事の上限で止まった（局面数の予算は残っている）。答えは予算切れと同じく unknown
+      os << ",\"probeCap\":true";
     }
     if (g_recon_overflow) {
       // 手順の組み立て（F1、主線）だけが読んだ局面で手の数の上限を越えた。答えは探索のまま、手順は主線でない
