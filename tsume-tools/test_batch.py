@@ -85,7 +85,15 @@ only them.
      merge and one lookup read thousands of entries, so 4M nodes took 113 s and 20M did not finish in 600 s. It now
      stops on the probe cap (verdict unknown, "probeCap": true, nodes below the budget), twice with the same node
      count, and so does the entry G*4f of its parent's MultiPV question, whose other entries keep their verdicts.
-     TEST_BATCH_ONLY=probecap runs only this check.
+     TEST_BATCH_ONLY=probecap runs checks 29-31.
+ 30. Probe cap inside MinLength shortening (batch arguments probefloor=F probepernode=0 make the cap a fixed step count
+     F, so it falls after the first proof): a capped answer keeps the proven mate as a budget stop does (verdict as
+     uncapped, pvComplete, mateLenMinimal false, mateLen not shorter than the uncapped one), never nomate; at least one
+     such answer. MultiPV under the same caps: no capped entry is refuted / notWithin, a capped mate entry is not
+     lenMinimal unless it mates at once.
+ 31. Probe cap inside the F1 / canonical oracle (rulef=1 pv=canonical post=MinLength): answers with "pvProbeCap"
+     exist; they keep the uncapped verdict, a complete PV, pvCanonical false, and a mateLenMinimal length equals the
+     uncapped length; the oracle's stop callback sees the cap as it sees its node limit.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -305,6 +313,60 @@ def probe_cap_check(binary):
     return int(not ok)
 
 
+def probe_cap_line_checks(binary):
+    """Checks 30-31: the probe cap inside MinLength shortening and inside the F1 / canonical oracle."""
+    cases = [json.loads(l) for l in open(os.path.join(HERE, 'tests', 'cases.jsonl'), encoding='utf-8')]
+    qs = [{'id': c['id'], 'sfen': c['sfen'], **({'moves': c['moves']} if c.get('moves') else {})} for c in cases]
+    lines = [json.dumps(q) for q in qs]
+    fails = 0
+    for check, extra, floors in (
+            (30, 'post=MinLength nodes=2000000', (1000, 10000, 30000, 100000)),
+            (31, 'post=MinLength rulef=1 pv=canonical nodes=2000000', (1000, 10000, 30000))):
+        base = {r['id']: r for r in run_batch(binary, lines, 64, extra)}
+        probs, hits = [], 0
+        for fl in floors:
+            for r in run_batch(binary, lines, 64, f'{extra} probefloor={fl} probepernode=0'):
+                b0 = base[r['id']]
+                if not r.get('probeCap'):
+                    continue
+                if r['verdict'] == 'nomate' or (r['verdict'] == 'mate' and b0['verdict'] != 'mate'):
+                    probs.append((fl, r['id'], r['verdict'], b0['verdict']))
+                    continue
+                if r['verdict'] != 'mate':
+                    continue
+                if not r.get('pvComplete'):
+                    probs.append((fl, r['id'], 'pv incomplete'))
+                if check == 30:
+                    hits += not r.get('mateLenMinimal')
+                    if r.get('mateLenMinimal') or r['mateLen'] < b0['mateLen']:
+                        probs.append((fl, r['id'], r.get('mateLen'), r.get('mateLenMinimal'), b0.get('mateLen')))
+                else:
+                    hits += bool(r.get('pvProbeCap'))
+                    if r.get('pvProbeCap') and r.get('pvCanonical'):
+                        probs.append((fl, r['id'], 'canonical under the cap'))
+                    if r.get('mateLenMinimal') and r.get('mateLen') != b0.get('mateLen'):
+                        probs.append((fl, r['id'], r.get('mateLen'), b0.get('mateLen')))
+        if check == 30:
+            # MultiPV children under the same caps (AND roots answer an error and are skipped)
+            mq = [json.dumps({**q, 'multipv': 'all'}) for q in qs]
+            for fl in floors:
+                for r in run_batch(binary, mq, 64, f'{extra} probefloor={fl} probepernode=0'):
+                    if r['verdict'] == 'error':
+                        continue
+                    for key in ('refuted', 'notWithin'):
+                        for e in r.get(key, []):
+                            if e.get('probeCap'):
+                                probs.append((fl, r['id'], key, e['move']))
+                    for e in r.get('mates', []):
+                        if e.get('probeCap') and e.get('lenMinimal') and e.get('mateLen') != 1:
+                            probs.append((fl, r['id'], 'mates', e['move'], e.get('mateLen')))
+        ok = not probs and hits > 0
+        print(f'{check}. probe cap inside {"shortening" if check == 30 else "the F1 / canonical oracle"}: '
+              f'{hits} capped answers of that kind, problems {probs[:4]}', 'ok' if ok else 'FAIL')
+        fails += not ok
+    return fails
+
+
 def review_checks(binary, hash_mb):
     """Checks 19 - 24 (the Codex review of 2f310445..024bdab2)."""
     fails = 0
@@ -437,7 +499,7 @@ def main():
     binary = sys.argv[1]
     hash_mb = int(sys.argv[2]) if len(sys.argv) > 2 else 1024
     if os.environ.get('TEST_BATCH_ONLY') == 'probecap':
-        fails = probe_cap_check(binary)
+        fails = probe_cap_check(binary) + probe_cap_line_checks(binary)
         print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
         sys.exit(1 if fails else 0)
     if os.environ.get('TEST_BATCH_ONLY') == 'review':
@@ -904,6 +966,7 @@ def main():
     fails += keep_table_check(binary, hash_mb)
     fails += keep_same_rule_check(binary, hash_mb)
     fails += probe_cap_check(binary)
+    fails += probe_cap_line_checks(binary)
     fails += review_checks(binary, hash_mb)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)

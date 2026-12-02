@@ -65,6 +65,8 @@ class KomoringHeights {
   bool MinLengthCertified() const { return min_length_certified_; }
   /// TSUME fork: 直前の探索が置換表を読む仕事の上限（search_monitor.hpp の kProbeStepsPerNode）で止まったか
   bool ProbeCapped() const { return monitor_.ProbeCapped(); }
+  /// TSUME fork: そのうち、探索のあとの手順の組み立て（F1、pv=canonical の RuleF1Solve）で止まったか
+  bool LineProbeCapped() const { return monitor_.LineProbeCapped(); }
   /// TSUME fork: 最後の探索で示した詰みの手数の上限（SearchResult::Len()。詰みを示していなければ -1）。
   /// BestMoves() は手順の復元なので、玉方が最長でない応手を選ぶとこれより短いことがある
   int ProvenLen() const { return proven_len_; }

@@ -608,3 +608,22 @@ The stop is a budget stop: the answer is `unknown` and carries `"probeCap": true
 `mates` entry). With one thread the step count is deterministic, so the answer is too. The example child now stops
 at 2,159,417 nodes in 5.5 s. A search that never reaches the cap is unchanged (same nodes, verdict, PV). Test:
 test_batch check 29 (`TEST_BATCH_ONLY=probecap`).
+
+Review (Codex, 2026-12-03) and the rule that a cap stop is a budget stop on every path:
+
+- The cap is checked where the node limit is (`ShouldStop`), so it leaves the same answer the node limit would at
+  that point. A cap during MinLength shortening after a proof keeps the proven mate with `mateLenMinimal` false (as a
+  node-limit stop does); a capped MultiPV child is never refuted / notWithin unless the cap fell only in the F1 line
+  phase after the F2 disproof (then the entry says `pvProbeCap`). TSUME's driver reads `mateLenMinimal` /
+  `lenMinimal` / `pvComplete`, so such a length is an upper bound there.
+- Once hit, the cap stays hit until the next phase (`phase_capped_`), as the node limit does: `SetMoveLimit` clears
+  `stop_`, the latch keeps stopping.
+- Phases: `NewSearch` and the start of `RuleF1Solve` (F1, pv=canonical) start a new allowance, as that phase gets a
+  new node budget. The F1 / canonical oracle's stop callback checks the cap with its node limit (its table reads count).
+  A cap in that phase also sets `"pvProbeCap": true`.
+- GC compaction is counted but not stopped midway (a half-compacted table loses entries behind holes); its work is
+  bounded by table size times run length and GC runs only above half full. The cap acts at the next `ShouldStop`.
+- The threshold `floor + perNode * nodes` saturates at 2^64 - 1.
+- Batch arguments `probefloor=` / `probepernode=` (defaults 256M / 256, reset after the batch) let test_batch place
+  the cap inside shortening (check 30) and inside the F1 / canonical oracle (check 31; it fails when the oracle
+  callback ignores the cap).

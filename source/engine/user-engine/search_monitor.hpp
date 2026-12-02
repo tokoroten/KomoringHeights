@@ -28,8 +28,20 @@ namespace detail {
 /// 越えたら、局面数の予算が残っていても止める（予算切れと同じく unknown）。ふつうの探索は 1 局面あたり 10 歩ほどで、
 /// 同じ盤面の持ち駒違いが何百もある盤面がつながった表では 1 局面あたり数千歩になり、20M 局面に何時間もかかった
 /// （2026-12-03 の再判定の hang）。1 スレッドなら歩数は決まるので、答えは決定的なまま
+/// 既定値。tsume-batch の引数 probefloor= / probepernode= が問いのまとめの間だけ変える（試験で上限を小さくするため）
 constexpr std::uint64_t kProbeStepsPerNode = 256;
 constexpr std::uint64_t kProbeStepsFloor = 256ULL * 1'000'000;
+inline std::uint64_t g_probe_steps_per_node = kProbeStepsPerNode;
+inline std::uint64_t g_probe_steps_floor = kProbeStepsFloor;
+
+/// floor + per_node * nodes（std::uint64_t の最大で飽和する）
+constexpr std::uint64_t ProbeStepsThreshold(std::uint64_t floor, std::uint64_t per_node, std::uint64_t nodes) noexcept {
+  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+  if (per_node != 0 && nodes > (kMax - floor) / per_node) {
+    return kMax;
+  }
+  return floor + per_node * nodes;
+}
 /// HashfullCheck をスキップする回数の割合
 constexpr std::uint32_t kHashfullCheeckSkipRatio = 4096;
 /// HashfullCheck の周期を計算する
@@ -76,9 +88,27 @@ class SearchMonitor {
     print_alarm_.Start(pv_interval);
     stop_check_.Start(100);
     stop_.store(false, std::memory_order_release);
-    probe_base_ = tl_probe_steps;
     probe_capped_ = false;
+    line_probe_capped_ = false;
+    StartProbePhase();
+    line_phase_ = false;
   }
+
+  /**
+   * @brief TSUME fork: 置換表を読む仕事の上限を数え直す（NewSearch と、探索のあとの手順の組み立て RuleF1Solve の始め）。
+   *
+   * 手順の組み立て（F1、pv=canonical）は局面数の予算を新しく持つ（探索で予算を使い切っていても）。仕事の上限も同じく
+   * 新しくする。止まった印（ProbeCapped）はこの問いの間は消さない
+   */
+  void StartProbePhase() {
+    probe_base_ = tl_probe_steps;
+    probe_node_base_ = MoveCount();
+    phase_capped_ = false;
+    line_phase_ = true;
+  }
+
+  /// TSUME fork: 手順の組み立て（StartProbePhase から）で上限を越えたことがあるか（tsume-batch の pvProbeCap）
+  bool LineProbeCapped() const { return line_probe_capped_; }
 
   /**
    * @brief 深さ `depth` の局面に訪れたことを報告する
@@ -175,18 +205,27 @@ class SearchMonitor {
   /// TSUME fork: この探索（NewSearch から）で、置換表を読む仕事の上限で止まったことがあるか（スレッド 0）
   bool ProbeCapped() const { return probe_capped_; }
 
-  /// TSUME fork: 置換表を読んだ歩数が上限（kProbeStepsFloor + kProbeStepsPerNode * 探索局面数）を越えたか（スレッド 0 だけが呼ぶ）
+  /**
+   * @brief TSUME fork: 置換表を読んだ歩数が上限（floor + per_node * 局面数、StartProbePhase から）を越えたか（スレッド 0 だけが呼ぶ）
+   *
+   * 一度越えたら、次の StartProbePhase まで越えたまま（局面数の上限と同じく、あとで局面数が増えても戻らない）。
+   * SetMoveLimit が止まった印 stop_ を消しても、ShouldStop はこれで止まり続ける
+   */
   bool ProbeCapHit() {
+    if (phase_capped_) {
+      return true;
+    }
     const std::uint64_t steps = tl_probe_steps - probe_base_;
-    if (steps <= detail::kProbeStepsFloor) {
+    if (steps <= detail::g_probe_steps_floor) {
       return false;
     }
-    const std::uint64_t nodes = MoveCount();
-    const bool hit = nodes < (std::numeric_limits<std::uint64_t>::max() - detail::kProbeStepsFloor) /
-                                 detail::kProbeStepsPerNode &&
-                     steps > detail::kProbeStepsFloor + detail::kProbeStepsPerNode * nodes;
-    probe_capped_ = probe_capped_ || hit;
-    return hit;
+    const std::uint64_t nodes = MoveCount() - probe_node_base_;
+    if (steps > detail::ProbeStepsThreshold(detail::g_probe_steps_floor, detail::g_probe_steps_per_node, nodes)) {
+      phase_capped_ = true;
+      probe_capped_ = true;
+      line_probe_capped_ = line_probe_capped_ || line_phase_;
+    }
+    return phase_capped_;
   }
 
   /// 今すぐ評価値を出力すべきかどうか。定期的に呼び出す必要がある。
@@ -222,8 +261,12 @@ class SearchMonitor {
   PeriodicAlarm print_alarm_;  ///< PV出力用のタイマー
   PeriodicAlarm stop_check_;   ///< 探索停止判断用のタイマー
 
-  std::uint64_t probe_base_{0};  ///< TSUME fork: NewSearch のときの tl_probe_steps（スレッド 0）
-  bool probe_capped_{false};     ///< TSUME fork: 置換表を読む仕事の上限で止まったか
+  std::uint64_t probe_base_{0};       ///< TSUME fork: StartProbePhase のときの tl_probe_steps（スレッド 0）
+  std::uint64_t probe_node_base_{0};  ///< TSUME fork: StartProbePhase のときの探索局面数
+  bool phase_capped_{false};          ///< TSUME fork: この段（StartProbePhase から）で上限を越えた（越えたまま）
+  bool probe_capped_{false};          ///< TSUME fork: この問い（NewSearch から）で上限を越えたことがある
+  bool line_phase_{false};            ///< TSUME fork: 今は手順の組み立て（RuleF1Solve）の段か
+  bool line_probe_capped_{false};     ///< TSUME fork: 手順の組み立ての段で上限を越えたことがある
   alignas(64) std::atomic<bool> stop_;  ///< 探索中止状態かどうか
   std::atomic<Depth> max_depth_;        ///< 最大探索深さ
 };

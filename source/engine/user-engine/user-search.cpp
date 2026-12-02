@@ -250,6 +250,8 @@ void Thread::search() {
 //
 //   tsume-batch [hash=<MB>] [nodes=<default budget>] [in=<path>] [out=<path>]
 //               [rulef=0|1|2] [threads=<N>] [ufz=forbid|allow] [multipv=<N>|all] [maxlen=<plies>] [pv=kh|canonical]
+//               [probefloor=<steps>] [probepernode=<steps>]  (the probe cap, search_monitor.hpp; defaults 256M
+//               and 256; test_batch lowers them to reach the cap inside shortening and the F1 / canonical oracle)
 //
 // Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
 // line "end". Each question is searched with 1 thread (threads=N: one shared table, rulef 0 / 2 only), an exact node
@@ -624,6 +626,7 @@ struct MpvChild {
   std::uint64_t nodes{0};
   bool depth_cutoff{false};
   bool probe_cap{false};
+  bool line_probe_cap{false};
   bool overflow{false};
   bool min_certified{false};
   std::vector<Move> pv;  ///< 子の局面からの詰み手順（根の手は含まない）
@@ -679,6 +682,7 @@ MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes
   out.nodes = out.total_nodes - g_canon_nodes - g_f1_kh_nodes;
   out.depth_cutoff = komori::g_depth_cutoff.load();
   out.probe_cap = g_searcher.ProbeCapped();
+  out.line_probe_cap = g_searcher.LineProbeCapped();
   g_table_after_cutoff = g_table_after_cutoff || out.depth_cutoff;
   out.overflow = komori::g_move_overflow.load();
   out.min_certified = g_searcher.MinLengthCertified();
@@ -713,6 +717,19 @@ MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes
     }
   }
   return out;
+}
+
+/// TSUME fork: MultiPV の項目の probeCap / pvProbeCap（立っているときだけ）。refuted / notWithin では、手順の組み立て
+/// （F1）の中だけで止まったとき（探索の不詰はそのまま）にしか立たない
+std::string ProbeCapFields(const MpvChild& c) {
+  std::string s;
+  if (c.probe_cap) {
+    s += ",\"probeCap\":true";
+  }
+  if (c.line_probe_cap) {
+    s += ",\"pvProbeCap\":true";
+  }
+  return s;
 }
 
 /// TSUME fork: multipv の問い（根は攻方の手番）。根の王手を USI の順に 1 手ずつ 1 問として探索し、1 行の答えを返す
@@ -915,19 +932,22 @@ std::string RunMultiPv(Position& pos,
     if (mt.child.probe_cap) {
       os << ",\"probeCap\":true";
     }
+    if (mt.child.line_probe_cap) {
+      os << ",\"pvProbeCap\":true";
+    }
     os << "}";
   }
   os << "],\"refuted\":[";
   for (std::size_t k = 0; k < refuted.size(); ++k) {
     os << (k ? "," : "") << "{\"move\":" << komori::tjson::Quote(refuted[k].first)
-       << ",\"nodes\":" << refuted[k].second.nodes << "}";
+       << ",\"nodes\":" << refuted[k].second.nodes << ProbeCapFields(refuted[k].second) << "}";
   }
   os << "]";
   if (maxlen > 0) {
     os << ",\"notWithin\":[";
     for (std::size_t k = 0; k < not_within.size(); ++k) {
       os << (k ? "," : "") << "{\"move\":" << komori::tjson::Quote(not_within[k].first)
-         << ",\"nodes\":" << not_within[k].second.nodes << "}";
+         << ",\"nodes\":" << not_within[k].second.nodes << ProbeCapFields(not_within[k].second) << "}";
     }
     os << "]";
   }
@@ -940,6 +960,9 @@ std::string RunMultiPv(Position& pos,
     }
     if (unknown[k].second.probe_cap) {
       os << ",\"probeCap\":true";
+    }
+    if (unknown[k].second.line_probe_cap) {
+      os << ",\"pvProbeCap\":true";
     }
     os << "}";
   }
@@ -967,6 +990,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   std::uint64_t threads = 1;
   bool ufz_default = false;
   std::uint64_t multipv_default = 0;
+  std::uint64_t probe_floor = komori::detail::kProbeStepsFloor;
+  std::uint64_t probe_per_node = komori::detail::kProbeStepsPerNode;
   bool canon_default = false;
   std::int64_t maxlen_default = -1;
   std::string arg;
@@ -1023,6 +1048,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
         bad_arg = true;
       }
       maxlen_default = static_cast<std::int64_t>(v);
+    } else if (key == "probefloor") {
+      // 置換表を読む仕事の上限（search_monitor.hpp）。既定 256M 歩と 1 局面 256 歩。test_batch が小さくして、短縮や
+      // 手順の組み立ての途中で上限に当たる経路を試す（このまとめ流しの間だけ）
+      read_uint(val, probe_floor);
+    } else if (key == "probepernode") {
+      read_uint(val, probe_per_node);
     } else if (key == "pv") {
       // canonical: 最短と確かめた詰みの手順を、USI の順で決定的に選び直す。kh（既定）: KomoringHeights の手順のまま
       if (val == "canonical") {
@@ -1057,6 +1088,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   Options["PvInterval"] = std::string("0");
   Options["NodesLimit"] = std::string("0");
   Options["ExactNodesLimit"] = std::string("true");
+  komori::detail::g_probe_steps_floor = probe_floor;
+  komori::detail::g_probe_steps_per_node = probe_per_node;
   is_ready();
   // eval_options.txt などが Threads を書き換えることがあるので、実際のスレッド数で決める
   if (Threads.size() != threads) {
@@ -1076,6 +1109,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     ~BatchStateGuard() {
       g_searcher.SetUsedEntryLog(false);
       g_batch_mode = false;
+      komori::detail::g_probe_steps_floor = komori::detail::kProbeStepsFloor;
+      komori::detail::g_probe_steps_per_node = komori::detail::kProbeStepsPerNode;
       for (const auto& [name, value] : saved) {
         Options[name] = value;
       }
@@ -1307,8 +1342,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       os << ",\"depthCutoff\":true";
     }
     if (g_searcher.ProbeCapped()) {
-      // 置換表を読む仕事の上限で止まった（局面数の予算は残っている）。答えは予算切れと同じく unknown
+      // 置換表を読む仕事の上限で止まった（局面数の予算は残っている）。答えは同じところでの予算切れと同じ
       os << ",\"probeCap\":true";
+    }
+    if (g_searcher.LineProbeCapped()) {
+      // そのうち、手順の組み立て（F1、pv=canonical）の中で止まった（組み立ての予算切れと同じ）
+      os << ",\"pvProbeCap\":true";
     }
     if (g_recon_overflow) {
       // 手順の組み立て（F1、主線）だけが読んだ局面で手の数の上限を越えた。答えは探索のまま、手順は主線でない

@@ -602,6 +602,8 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
   Node n{nn, is_root_or_node};
   // ノード数は KomoringHeights と同じ数え方（局面を進めた回数。oracle の局面も、近道の探索も、F2 の判定も入る）
   const auto start = Threads.nodes_searched();
+  // 局面数の予算（extra_nodes）を新しく持つのと同じく、置換表を読む仕事の上限も数え直す
+  monitor_.StartProbePhase();
   const auto limit = extra_nodes == 0 || start > std::numeric_limits<std::uint64_t>::max() - extra_nodes
                          ? std::numeric_limits<std::uint64_t>::max()
                          : start + extra_nodes;
@@ -665,7 +667,8 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
         monitor_.SetMoveLimit(limit);
         return r.IsFinal() && r.Pn() == 0 ? Tri::kYes : Tri::kUnknown;
       },
-      [limit]() { return Threads.nodes_searched() >= limit; },
+      // 予算切れ: 局面数の上限か、置換表を読む仕事の上限（越えたまま）。oracle の表引き（BuildQuery）も歩数に入る
+      [this, limit]() { return Threads.nodes_searched() >= limit || monitor_.ProbeCapHit(); },
       // 順の手がかり: 置換表にある F2 の結果（詰まない手数、詰む手数）
       [this](Node& x, Move m) {
         const auto query = tt_.BuildChildQuery(x, m);
