@@ -38,6 +38,7 @@
 #define KOMORI_RULE_F1_HPP_
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -176,6 +177,46 @@ inline std::vector<Move> CaptureForms(const Position& pos, Square s, Square q) {
     }
   }
   return out;
+}
+
+/// 攻方の王手 m のあとの局面で、玉方の玉に利きの無い逃げ場所があるか（局面を進めずに、m のあとの駒の配置で利きを
+/// 数える）。あれば玉の手が応手にあり（F2 は打つ手だけを外す）、m のあとの局面は 0 手では詰まない（Defense(・, 0) が
+/// kNo）。false は「分からない」（局面を進めて確かめる）。Oracle の 1 手の問い（Attack(・, 1)、oracle の葉）で、王手ごとに
+/// 局面を進めて応手を数えていたのを省く（2026-12-02: 主線の組み立ての pvNodes の約 8 割がここだった）。答えは変わらない
+inline bool KingEscapesAfter(const Position& pos, Move m) {
+  const Color us = pos.side_to_move();
+  const Color them = ~us;
+  const Square ksq = pos.king_square(them);
+  if (ksq == SQ_NB) {
+    return false;
+  }
+  const Square to = to_sq(m);
+  const bool drop = is_drop(m);
+  const Piece pc = drop ? make_piece(us, move_dropped_piece(m)) : pos.moved_piece_after(m);
+  Bitboard occ = pos.pieces();
+  Bitboard moved_from(ZERO);
+  if (!drop) {
+    moved_from = Bitboard(from_sq(m));
+    occ = occ & ~moved_from;
+  }
+  occ = occ | Bitboard(to);
+  // 玉が動いたあとは、玉の元の升を飛び駒の利きが通る
+  const Bitboard occ_k = occ & ~Bitboard(ksq);
+  const Bitboard mover_effect = effects_from(pc, to, occ_k);
+  // 玉方の駒の無い隣の升（m で取られた玉方の駒の升 to は、玉が m の駒を取り返す升として数える）
+  Bitboard cand = kingEffect(ksq) & ~(pos.pieces(them) & ~Bitboard(to));
+  while (cand) {
+    const Square sq = cand.pop();
+    // 攻方の駒は m の前の配置で数え、動いた駒は元の升から外して行き先 to からの利きを足す（玉が to で取るなら足さない）
+    if (pos.attackers_to(us, sq, occ_k) & ~moved_from) {
+      continue;
+    }
+    if (sq != to && mover_effect.test(sq)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 /// Oracle の表の大きさの上限（エントリ数）。超えそうになったら表を空にする（答えは変わらず、費用だけが変わる）
@@ -428,6 +469,28 @@ class Oracle {
         return Tri::kYes;
       }
     }
+    // 1 手詰（局面を進めない判定。反則の手（打ち歩詰めなど）は手の一覧にあるかで除く）。合法手の無い詰みなので純粋
+    if (!n.Pos().in_check()) {
+      const Move m1 = Mate::mate_1ply(n.Pos());
+      if (m1 != MOVE_NONE) {
+        const auto low = static_cast<std::uint32_t>(m1) & 0xffffU;
+        for (const Move m : moves) {
+          if ((static_cast<std::uint32_t>(m) & 0xffffU) == low) {
+#if defined(KOMORI_VERIFY_ESCAPE)
+            n.DoMove(m);
+            const bool mated = MoveList<LEGAL_ALL>(n.Pos()).size() == 0;
+            n.UndoMove();
+            if (!mated) {
+              sync_cout << "info string error: mate_1ply " << n.Pos().sfen() << " " << USI::move(m) << sync_endl;
+              std::abort();
+            }
+#endif
+            pure_ = true;
+            return Tri::kYes;
+          }
+        }
+      }
+    }
     if (shortcut_ && (bound >= 3 || !f1_)) {
       const Tri t = shortcut_(n, bound);
       if (t != Tri::kUnknown) {
@@ -438,6 +501,15 @@ class Oracle {
     Tri result = Tri::kNo;
     bool pure = false;
     for (const auto i : Order(n, moves, true, bound)) {
+      if (bound == 1 && KingEscapesAfter(n.Pos(), moves[i])) {
+#if defined(KOMORI_VERIFY_ESCAPE)
+        if (Child(n, moves[i], 0) == Tri::kYes) {
+          sync_cout << "info string error: KingEscapesAfter " << n.Pos().sfen() << " " << USI::move(moves[i]) << sync_endl;
+          std::abort();
+        }
+#endif
+        continue;  // 王手のあと玉が逃げられる: 0 手では詰まない
+      }
       result = Or3(result, Child(n, moves[i], bound - 1));
       if (result == Tri::kYes) {
         pure = pure_;
@@ -460,8 +532,43 @@ class Oracle {
 
   Tri Defense(Node& n, int bound) {
     // 0 手: 盤上の駒を動かす応手があれば詰みではない（Rust `oracle_defense` と同じ近道。応手の一覧と F2 の判定を省く）
-    if (bound <= 0 && moves_.find(n.GetKey()) == moves_.end() && HasLegalBoardMove(n.Pos())) {
-      return Tri::kNo;
+    if (bound <= 0 && moves_.find(n.GetKey()) == moves_.end()) {
+      if (HasLegalBoardMove(n.Pos())) {
+        return Tri::kNo;
+      }
+      // 0 手で詰むのは、応手（F2 では無駄合でない打つ手）が 1 つも無いときだけ。応手の一覧（F2 ですべての打つ手を判定
+      // する）を作らず、無駄合でない打つ手が 1 つ見つかればそこで止める。答えも純粋かどうかも一覧を作るときと同じ
+      if (g_rule_f2.load(std::memory_order_relaxed)) {
+        Position& pos = const_cast<Position&>(n.Pos());
+        const MoveList<LEGAL_ALL> legal(pos);
+        if (legal.size() == 0) {
+          pure_ = true;
+          return pos.in_check() ? Tri::kYes : Tri::kNo;
+        }
+        const Square s = rule_f::F2Applies(pos);
+        if (s == SQ_NB) {
+          return Tri::kNo;  // 線上への打つ手でない応手がある（F2 は当たらない）
+        }
+        for (const auto& m : legal) {
+          if (!rule_f::IsFutileDrop(pos, s, m.move, 0)) {
+#if defined(KOMORI_VERIFY_ESCAPE)
+            if (Moves(n)->empty()) {
+              sync_cout << "info string error: futile leaf no " << pos.sfen() << sync_endl;
+              std::abort();
+            }
+#endif
+            return Tri::kNo;
+          }
+        }
+#if defined(KOMORI_VERIFY_ESCAPE)
+        if (!Moves(n)->empty()) {
+          sync_cout << "info string error: futile leaf " << pos.sfen() << sync_endl;
+          std::abort();
+        }
+#endif
+        pure_ = false;  // 応手はすべて無駄合（合法手はある）
+        return pos.in_check() ? Tri::kYes : Tri::kNo;
+      }
     }
     const auto replies_ptr = Moves(n);
     const auto& replies = *replies_ptr;
