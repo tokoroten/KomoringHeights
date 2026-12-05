@@ -45,8 +45,8 @@ Checks
  16. rulef=1 (rule F classical = F1 + F2, rule_f1.hpp): the mate lengths and main lines of TSUME's Rust solver on
      its own fixtures (credit.rs EXAMPLE_1/2/3, the defender root, SHORTENED_7_TO_5, two effective interpositions,
      the owner's 15 -> 11 example), maxlen under F (11: mate although F2 needs 15; 9: notWithin), the MultiPV entry
-     of the owner's first move, verdicts equal rulef=2 and lengths never longer on the questions of check 1, and
-     threads=2 refused.
+     of the owner's first move, verdicts equal rulef=2 and lengths never longer on the questions of check 1 (threads=N:
+     check 32).
  18. rulef=1 on the three v2-gate rows with chains of pawn interpositions (each captured, then another): F2 says 17
      plies, F1 + F2 says 11, 11 and 7 (Rust's matePly) with Rust's main lines, given nodes=20M (with the nomate
      check of C(n) they need 2 K, 1.35 M and 7.4 M F1 nodes; the last one does not fit in 5 M).
@@ -94,6 +94,15 @@ only them.
  31. Probe cap inside the F1 / canonical oracle (rulef=1 pv=canonical post=MinLength): answers with "pvProbeCap"
      exist; they keep the uncapped verdict, a complete PV, pvCanonical false, and a mateLenMinimal length equals the
      uncapped length; the oracle's stop callback sees the cap as it sees its node limit.
+ 32. threads=N main line (2026-12-06, docs/tsume/mt-line.md): rulef=1 and pv=canonical run with N threads (the helpers
+     share the rule-F oracle's table). On the Rust fixtures of check 16, the owner's example with maxlen 11 / 9 and
+     MultiPV, the chained-interposition rows of check 18, the 13 issue-15 positions (rulef=1, pv=canonical rulef=2
+     and rulef=0) and the first pv=canonical rulef=2 rows of check 1, threads=4 never contradicts one thread's
+     verdict, and where both settled them it gives the same mateLen (mateLenMinimal) and PV (pvCanonical), MultiPV
+     entries likewise; a length or line settled on one side only is allowed only when the other side spent the
+     question's budget (one budget over all threads), and at least 3/4 of the questions must be canonical on both.
+     Regression (2026-12-06): a maxlen question whose F1 mate in 4 came back notWithin at 8 threads (a thread that
+     unwound to an answered ancestor stored a partial answer), asked 8 times at threads=8. TEST_BATCH_ONLY=threads runs only this check.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -178,6 +187,86 @@ def go_mate_after_batch(binary, args, question, sfen, timeout=300):
         pass
     p.wait(timeout=timeout)
     return last
+
+
+def threads_line_check(binary, hash_mb):
+    """Check 32: rulef=1 / pv=canonical with threads=4 give the single-thread answers (docs/tsume/mt-line.md)."""
+    owner = 'pBk6/5G3/S3L4/1+p7/2G6/2L6/9/9/9 b P2rb2g3s4n2l15p 1'
+    sfens = [
+        ('ex3', '6G1k/9/9/6N2/6+B2/9/9/9/9 b 2rb3g4s3n4l18p 1'),
+        ('ex3def', '6G1k/9/9/5+BN2/9/9/9/9/9 w 2rb3g4s3n4l18p 1'),
+        ('ex1', '4+B1k2/2+R6/9/9/3R5/9/9/9/9 b b4g4s4n4l18p 1'),
+        ('ex2', '4+B1k2/2+R6/9/9/9/9/9/9/3R5 b b4g4s4n4l18p 1'),
+        ('s75', '9/5+R3/9/7k1/5+S1B1/9/6G2/9/+B8 b 18p4l4n3s3gr 1'),
+        ('eff', '9/2+B1+R4/9/6g2/6k2/9/5S3/9/9 b Grb2g3s4n4l18p 1'),
+        ('eff2', '9/9/R8/9/1G1kp4/9/3G1R3/9/9 b P2b2g4s4n4l16p 1'),
+        ('owner', owner),
+        ('t3-0067990e37ee7ead', '9/9/9/9/9/6B2/8R/5+S2S/8k b rb4g2s4n4l18p 1'),
+        ('t3-005601ad005a7258', '9/9/8R/9/9/9/6p2/R6+l1/5G1k1 b S2b3g3s4n3l17p 1'),
+        ('t3-ff57be71b5a8c3b0', 'B8/9/9/9/4+R2+S1/7l1/8G/7k1/7+s1 b rb3g2s4n3l18p 1'),
+    ]
+    sfens += [tuple(l.rstrip('\n').split('\t')[:2]) for l in open(os.path.join(HERE, 'tests', 'issue15.tsv'),
+                                                                   encoding='utf-8')
+              if l.strip() and not l.startswith('#')]
+    cases = [{'id': f'{rulef}-{i}', 'sfen': sf, 'rulef': rulef} for rulef in (1, 2, 0) for i, sf in sfens]
+    cases += [{'id': 'L11', 'sfen': owner, 'maxlen': 11, 'rulef': 1},
+              {'id': 'L9', 'sfen': owner, 'maxlen': 9, 'rulef': 1},
+              {'id': 'mpv', 'sfen': owner, 'multipv': 'all', 'rulef': 1}]
+    for c in [json.loads(l) for l in open(os.path.join(HERE, 'tests', 'cases.jsonl'), encoding='utf-8')][:8]:
+        cases.append({'id': 'c-' + str(c['id']), 'sfen': c['sfen'], 'moves': c.get('moves', []), 'rulef': 2,
+                      'nodes': 2000000})
+    lines = [json.dumps(q) for q in cases]
+    extra = 'post=MinLength pv=canonical nodes=20000000'
+    one = run_batch(binary, lines, hash_mb, extra)
+    four = run_batch(binary, lines, hash_mb, extra + ' threads=4')
+    probs, both, budget = [], 0, 0
+
+    def spent(x, q):
+        # the line build stopped on the question's budget (or the probe cap): an unsettled line is then allowed
+        limit = q.get('nodes', 20000000)
+        return int(x.get('pvNodes') or 0) >= limit or x.get('pvProbeCap') or x.get('probeCap')
+
+    for q, a, b in zip(cases, one, four):
+        if {a['verdict'], b['verdict']} >= {'mate', 'nomate'} or {a['verdict'], b['verdict']} >= {'mate', 'notWithin'}:
+            probs.append((q['id'], 'contradiction', a['verdict'], b['verdict']))
+            continue
+        # length and line are compared where both settled them; settled on one side only is allowed when the other
+        # side ran out of budget (one budget over all threads), never otherwise
+        for flag, keys in (('mateLenMinimal', ('mateLen',)), ('pvCanonical', ('pv',))):
+            if a.get(flag) and b.get(flag):
+                both += flag == 'pvCanonical'
+                if any(a.get(k) != b.get(k) for k in keys):
+                    probs.append((q['id'], keys[0], a.get(keys[0]), b.get(keys[0])))
+            elif a.get(flag) != b.get(flag):
+                if not spent(b if a.get(flag) else a, q):
+                    probs.append((q['id'], flag, a.get(flag), b.get(flag)))
+                budget += flag == 'pvCanonical'
+        if 'mates' in a and 'mates' in b:
+            ea = {m['move']: m for m in a['mates']}
+            for m in b['mates']:
+                o = ea.get(m['move'])
+                if o is None:
+                    continue
+                if o.get('lenMinimal') and m.get('lenMinimal') and o.get('mateLen') != m.get('mateLen'):
+                    probs.append((q['id'], 'mpv mateLen', m['move']))
+                if o.get('pvCanonical') and m.get('pvCanonical') and o.get('pv') != m.get('pv'):
+                    probs.append((q['id'], 'mpv pv', m['move']))
+            ra = {m['move'] for m in a.get('refuted', []) + a.get('notWithin', [])}
+            rb = {m['move'] for m in b.get('refuted', []) + b.get('notWithin', [])}
+            if ra & {m['move'] for m in b['mates']} or rb & set(ea):
+                probs.append((q['id'], 'mpv contradiction'))
+    # an unwinding thread (an ancestor answered by another thread) left a loop early and stored the partial answer of
+    # the node it left (an attack node's "no so far" as a refutation): this maxlen question of the 6,630-question replay
+    # (cycle set, seq 4 #53, F1 mate in 4 where F2 says no mate within 6) then answered notWithin at 8 threads
+    q53 = {'sfen': '9/9/2B6/9/6+R+S1/7l1/8G/7k1/7+s1 w Br3g2s4n3l18p 4', 'maxlen': 6, 'rulef': 1, 'nodes': 20000000}
+    r53 = run_batch(binary, [json.dumps({**q53, 'id': k}) for k in range(8)], hash_mb, 'post=MinLength threads=8')
+    for r_ in r53:
+        if r_['verdict'] != 'mate' or r_.get('mateLen') != 4:
+            probs.append(('q53', r_['id'], r_['verdict'], r_.get('mateLen')))
+    ok = not probs and both >= len(cases) * 3 // 4
+    print(f'32. threads=4 main line: {len(cases)} questions, {both} canonical on both, {budget} canonical on one side '
+          f'only (budget), problems {probs[:4]}', 'ok' if ok else 'FAIL')
+    return int(not ok)
 
 
 def issue15_check(binary, hash_mb):
@@ -504,6 +593,10 @@ def main():
         sys.exit(1 if fails else 0)
     if os.environ.get('TEST_BATCH_ONLY') == 'review':
         fails = review_checks(binary, hash_mb)
+        print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
+        sys.exit(1 if fails else 0)
+    if os.environ.get('TEST_BATCH_ONLY') == 'threads':
+        fails = threads_line_check(binary, hash_mb)
         print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
         sys.exit(1 if fails else 0)
     cases = [json.loads(l) for l in open(os.path.join(HERE, 'tests', 'cases.jsonl'), encoding='utf-8')]
@@ -918,9 +1011,6 @@ def main():
             probs16.append(('verdict', x2['id'], x2['verdict'], x1['verdict']))
         if x2.get('mateLenMinimal') and x1.get('mateLenMinimal') and x1['mateLen'] > x2['mateLen']:
             probs16.append(('longer', x2['id'], x2['mateLen'], x1['mateLen']))
-    t2 = run_batch(binary, [json.dumps({'id': 't2', 'sfen': owner})], hash_mb, 'threads=2 rulef=1')[0]
-    if t2['verdict'] != 'error':
-        probs16.append(('threads=2', t2['verdict']))
     ok = not probs16
     print(f'16. rulef=1: {len(f1cases)} Rust fixtures, maxlen, multipv, {len(qs16)} verdict checks, problems '
           f'{probs16[:4]}', 'ok' if ok else 'FAIL')
@@ -968,6 +1058,7 @@ def main():
     fails += probe_cap_check(binary)
     fails += probe_cap_line_checks(binary)
     fails += review_checks(binary, hash_mb)
+    fails += threads_line_check(binary, hash_mb)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)
 

@@ -54,7 +54,7 @@ Arguments (2026-12-02; an unknown argument stops the batch with "bad tsume-batch
 | `hash` | MB of the table | TSUME driver, Rust oracle |
 | `nodes` | default budget of a question (0 = unlimited); the search, its shortening and the rule-F / canonical reconstruction each get it | TSUME driver, Rust oracle |
 | `rulef` | 0 (default), 2 (rule F2), 1 (rule F classical, F1 + F2) | Rust oracle (the driver per question) |
-| `threads` | search threads of a question (default 1; rulef=1 needs 1) | Rust oracle (`--rule-b-oracle-threads`) |
+| `threads` | search threads of a question (default 1); with rulef=1 / pv=canonical the helpers also share the F1 oracle's table (`mt-line.md`) | Rust oracle (`--rule-b-oracle-threads`), TSUME driver (stage 3, main line) |
 | `ufz`, `multipv`, `maxlen`, `pv` | defaults of the question fields of the same name | (per question) |
 | `in`, `out` | files instead of stdin / stdout (with stdout, non-JSON diagnostic lines may appear) | dev tools (`tsume-tools/*.sh`, `parity_rust.py`) |
 
@@ -94,7 +94,8 @@ use). The last commit with them is 06d9d9b6.
 ## Open issues
 
 - More than 110 moves at a node is refused (error), not supported; no real position with more was found to test it.
-- Multi-thread search is untouched (exact limits are single-thread only).
+- Multi-thread search is not deterministic (exact limits are single-thread only); the rule-F length and main line
+  are (see `mt-line.md`).
 - Rule F: `rulef=1` gives TSUME's classical rule F (F1 + F2) after the F2 search (see "Rule F classical" below);
   its cost grows with the length (refuting "mate within L - 2" is a full-width bounded search).
 
@@ -117,6 +118,12 @@ With N > 1 the used-entry log is off (full clear per question), and results are 
 threads stop at their next check, so a stopped search overshoots by a few nodes (at most 26 seen at 4 threads).
 On the 40 heaviest bench200 questions at 20 M nodes, 4 threads gave no verdict that contradicts 1 thread; 4 of the
 40 that 1 thread resolved were unknown with 4 threads at the same total budget (wall time 507 s -> 118 s).
+
+Since 2026-12-06 (`tsume/mt-line`, design and measurements in `mt-line.md`) `rulef=1` and `pv=canonical` also run with
+N threads: after the df-pn, thread 0 builds the length and main line as with one thread, and the other threads run
+the same build on their own copy of the root over a shared F1 oracle table (exact facts only, ABDADA-style deferral),
+so the answer equals one thread's whenever thread 0's build finishes; only node counts, and near the budget which
+questions end unknown, vary. The question's `nodes` is one budget over all threads.
 
 ## ufz=allow, MultiPV listing and the rule F2 recapture (branch `tsume/ufz-multipv`, 2026-12-01)
 
@@ -200,7 +207,7 @@ like any other mate (`mateLen` 1, `lenMinimal` true); under ufz=allow a pawn-dro
 ### pv=canonical (TSUME's designated main line) and listMoves
 
 `tsume-batch pv=canonical` or `"pv": "canonical"` in a question (default `kh`: KomoringHeights' own PV,
-described below). Only with `post=MinLength`, one thread, and only when the shortening finished (`mateLenMinimal`):
+described below). Only with `post=MinLength`, and only when the shortening finished (`mateLenMinimal`):
 the PV is TSUME's **designated main line** (`docs/rules.md` "Designated main line", Rust `exact.rs`
 `designated_main_line`), built by `rule_f1.hpp` `MainLine` from bounded questions (`KomoringHeights::ProveWithin`,
 whose answers are exact under the batch's rule F, so the F2 oracle uses both proofs and disproofs; a repetition-based
@@ -306,7 +313,8 @@ mates within b - 1; any other defence node: every reply's child within b - 1.
   a 2^22-entry table and 8.0 M with 2^21. A heavy row can still cost more than without any bound
   (t3-021535d2bc213e0f, 17 plies: 120 M F1 nodes unbounded, 176 M at `USI_Hash=256`).
 - Output under `rulef=1`: `mateLenMinimal` (the F length is proven minimal), `pvCanonical`, `pvNodes` always; MultiPV
-  entries carry their F length, `lenMinimal` and `pvCanonical`. `threads` must be 1.
+  entries carry their F length, `lenMinimal` and `pvCanonical`. With `threads=N` the F1 phase runs on N threads
+  (`mt-line.md`).
 
 **Bounded question `targetLen` (removed 2026-12-02)**: `"targetLen": L` asked F1 for "mate within b?" from the root's
 parity up to L - 2, then "mate within L?", and built the main line at L (`withinTarget` / `belowTarget` in the answer,

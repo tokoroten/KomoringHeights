@@ -179,7 +179,17 @@ void Thread::search() {
   // rulef=1: F2 の判定の覚えは問いごとに消す（打ち歩詰めの扱いが問いごとに変わりうる）
   komori::rule_f::ClearFutileMemo();
   const auto result = g_searcher.Search(rootPos, IsPosOrNode(rootPos));
-  if (id() == 0) {
+  if (id() != 0) {
+    // TSUME fork（2026-12-06）: threads=N では、探索のあとスレッド 0 の手順の組み立て（F1、主線）を手伝う
+    g_searcher.HelperLoop(rootPos);
+    return;
+  }
+  {
+    // スレッド 0: ほかのスレッドの探索を止めて待たせ、抜けるときに必ず帰す
+    g_searcher.BeginPostSearch();
+    struct ReleaseHelpers {
+      ~ReleaseHelpers() { g_searcher.EndPostSearch(); }
+    } release_helpers;
     g_search_result = result;
     g_canon_tried = false;
     g_canon_ok = false;
@@ -197,7 +207,7 @@ void Thread::search() {
     const int proven_len = g_searcher.ProvenLen() >= 0 ? g_searcher.ProvenLen()
                                                        : static_cast<int>(g_searcher.BestMoves().size());
     // 規約 F（F1 + F2）: F2 の詰みの手数（または maxlen）以内で、F の手数と主線を決める
-    if (g_f1_mode && Threads.size() == 1 && !search_overflow) {
+    if (g_f1_mode && !search_overflow) {
       int upper = -1;
       if (result == komori::NodeState::kProven) {
         // F2 で L 手以内に詰むなら、F1 + F2 でも L 手以内に詰む
@@ -222,7 +232,7 @@ void Thread::search() {
       }
     }
     // 最短と確かめた詰みだけ選び直す（手数 L が最短でないと「攻方は最短、玉方は最長」の手順にならない）
-    if (g_canon_mode && !g_f1_mode && Threads.size() == 1 && result == komori::NodeState::kProven &&
+    if (g_canon_mode && !g_f1_mode && result == komori::NodeState::kProven &&
         g_searcher.MinLengthCertified() && !komori::g_depth_cutoff.load() && !search_overflow) {
       {
         const auto before = Threads.nodes_searched();
@@ -254,7 +264,8 @@ void Thread::search() {
 //               and 256; test_batch lowers them to reach the cap inside shortening and the F1 / canonical oracle)
 //
 // Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
-// line "end". Each question is searched with 1 thread (threads=N: one shared table, rulef 0 / 2 only), an exact node
+// line "end". Each question is searched with 1 thread (threads=N: one shared table; under rulef=1 / pv=canonical the
+// helpers also share the rule-F oracle's table, docs/tsume/mt-line.md), an exact node
 // limit, and a cleared transposition table, so the answer depends only on the question (and the hash size). A question
 // with "keepTable": true keeps the table the previous questions of the batch left (the table is still cleared when the
 // rules (rule F2, ufz) differ from those that filled it): its answer then depends on the questions since the last one
@@ -265,7 +276,7 @@ void Thread::search() {
 //                (the question's budget, 0 = unlimited: the search, the shortening (post) and the reconstruction of
 //                rule F's length and main line (rulef=1) or of the canonical line (pv=canonical) each get it), optional
 //                "rulef" (0; 2: rule F2, futile interpositions are no replies; 1: rule F classical = F1 + F2, lengths and
-//                main line from rule_f1.hpp after the F2 search, threads=1), "ufz", "multipv", "maxlen", "pv",
+//                main line from rule_f1.hpp after the F2 search), "ufz", "multipv", "maxlen", "pv",
 //                "listMoves" (override the batch arguments; listMoves: "rootMoves", the root's moves in USI order),
 //                "keepTable" (true: do not clear the table before this question; MultiPV children share it too),
 //                "post" ("None" (default) | "UpperBound" | "MinLength": the shortening after the search; a question
@@ -1190,24 +1201,21 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       continue;
     }
 
-    // rulef=1（F1 + F2）は、F2 で探索してから rule_f1.hpp で手数と主線を決める（1 スレッドだけ）
-    if (rulef == 1 && threads != 1) {
-      *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":\"rulef=1 needs threads=1\"}" << std::endl;
-      continue;
-    }
+    // rulef=1（F1 + F2）は、F2 で探索してから rule_f1.hpp で手数と主線を決める（threads=N なら、スレッド 0 の組み立てを
+    // ほかのスレッドが表を分け合って手伝う。答えは 1 スレッドと同じ、docs/tsume/mt-line.md）
     komori::g_rule_f2.store(rulef != 0);
     g_option.post_search_level = extra.post == "MinLength"    ? komori::PostSearchLevel::kMinLength
                                  : extra.post == "UpperBound" ? komori::PostSearchLevel::kUpperBound
                                                               : komori::PostSearchLevel::kNone;
-    g_canon_mode = extra.canonical && threads == 1;
+    g_canon_mode = extra.canonical;
     // 手順の組み立て（F1、pv=canonical）の予算は問いの nodes（探索と同じ。0 = 上限なし）
     g_canon_budget = nodes;
     g_f1_mode = rulef == 1;
     g_f1_budget = g_canon_budget;
     komori::g_rule_f_memo.store(g_f1_mode);
-    // F2 の判定の覚え: USI_Hash の 1/16（1 エントリ約 48 バイト）
+    // F2 の判定の覚え: USI_Hash の 1/16（1 エントリ約 48 バイト）。スレッドごとの覚えなので、threads=N ではその 1/N
     komori::g_rule_f_memo_cap.store(std::max<std::size_t>(
-        static_cast<std::size_t>((std::max<std::uint64_t>(hash_mb, 16) << 20) / 16 / 48), std::size_t{1} << 20));
+        static_cast<std::size_t>((std::max<std::uint64_t>(hash_mb, 16) << 20) / 16 / 48 / threads), std::size_t{1} << 20));
     if (extra.multipv > 0) {
       *out << RunMultiPv(pos, states, id, sfen, moves, nodes, extra.multipv, rulef, extra.ufz_allow, extra.post, extra.maxlen,
                          extra.keep_table)

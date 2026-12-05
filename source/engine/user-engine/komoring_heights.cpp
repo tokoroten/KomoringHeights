@@ -169,6 +169,14 @@ void KomoringHeights::NewSearch(const Position& n, bool is_root_or_node) {
     tt_rule_tag_ = RuleTag();
   }
   tt_.NewSearch();
+  {
+    // TSUME fork: 前の探索の手伝いの状態を戻す（どのスレッドもまだ探索を始めていない）
+    std::lock_guard<std::mutex> lock(helper_mu_);
+    helpers_parked_ = 0;
+    helpers_done_ = 0;
+    helpers_released_ = false;
+    helper_job_ = nullptr;
+  }
   monitor_.NewSearch(tt_.Capacity(), option_.pv_interval, option_.nodes_limit, option_.exact_nodes_limit);
   best_moves_.clear();
   score_ = Score{};
@@ -576,6 +584,8 @@ constexpr std::uint64_t kF1RootNomateNodes = 200000;
 constexpr int kF1RootNomateMinBound = 17;
 /// MainLine が組み立てる節の数の上限（超えたら、USI の順の貪欲な手順にする）
 constexpr std::size_t kF1GraphCap = 200000;
+/// threads=N のとき、oracle の表を分ける区画の数（区画ごとに鍵を持つ）
+constexpr std::size_t kF1Shards = 256;
 }  // namespace
 
 rule_f1::Oracle::Caps RuleF1Caps(std::uint64_t hash_mb) {
@@ -588,6 +598,71 @@ rule_f1::Oracle::Caps RuleF1Caps(std::uint64_t hash_mb) {
   caps.table = std::max<std::size_t>(static_cast<std::size_t>(bytes / 8 / 48), std::size_t{1} << 22);
   caps.moves = std::max<std::size_t>(static_cast<std::size_t>(bytes / 16 / 160), std::size_t{1} << 18);
   return caps;
+}
+
+void KomoringHeights::HelperLoop(Position& root) {
+  std::unique_lock<std::mutex> lock(helper_mu_);
+  ++helpers_parked_;
+  helper_cv_.notify_all();
+  // 前の探索までに配った仕事は済んでいる（スレッド 0 は全員がここに来てから次の仕事を配る）。0 から数えると、前の番号を
+  // 新しい仕事と取り違えて空の仕事を「終えた」と数え、スレッド 0 がまだ走っている手伝いを待たずに表を捨てていた
+  std::uint64_t seen = helper_gen_;
+  for (;;) {
+    helper_cv_.wait(lock, [&] { return helpers_released_ || helper_gen_ != seen; });
+    if (helper_gen_ != seen) {
+      seen = helper_gen_;
+      const auto job = helper_job_;
+      lock.unlock();
+      if (job) {
+        job(root);
+      }
+      lock.lock();
+      ++helpers_done_;
+      helper_cv_.notify_all();
+      continue;
+    }
+    break;  // released
+  }
+}
+
+void KomoringHeights::BeginPostSearch() {
+  if (Threads.size() <= 1) {
+    return;
+  }
+  monitor_.StopHelpers(true);
+  std::unique_lock<std::mutex> lock(helper_mu_);
+  helper_cv_.wait(lock, [&] { return helpers_parked_ + 1 >= Threads.size(); });
+}
+
+void KomoringHeights::EndPostSearch() {
+  if (Threads.size() <= 1) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(helper_mu_);
+  helpers_released_ = true;
+  helper_cv_.notify_all();
+}
+
+void KomoringHeights::RunWithHelpers(const std::function<void(Position&)>& job, const std::function<void()>& main) {
+  if (Threads.size() <= 1) {
+    main();
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(helper_mu_);
+    helper_job_ = job;
+    helpers_done_ = 0;
+    ++helper_gen_;
+    monitor_.StopHelpers(false);
+  }
+  helper_cv_.notify_all();
+  main();
+  // スレッド 0 の仕事が終わった: 手伝いの探索（近道の KomoringHeights の探索）を止め、全員が仕事を抜けるまで待つ
+  // （仕事が使う表はスレッド 0 のこの関数の呼び手が持っている）
+  monitor_.StopHelpers(true);
+  std::unique_lock<std::mutex> lock(helper_mu_);
+  helper_cv_.wait(lock, [&] { return helpers_done_ + 1 >= Threads.size(); });
+  helper_job_ = nullptr;
 }
 
 rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
@@ -626,77 +701,96 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
       return out;
     }
   }
-  rule_f1::Oracle oracle{
-      0,
-      // 近道: 置換表、または KomoringHeights の有界探索。
-      // f1: F2 で bound 手以内に詰むと分かれば F1 + F2 でも詰む（詰まないとは言えない）。小さな予算で、7 手以上だけ。
-      // f1 でない（pv=canonical、rulef=0 / 2）: oracle の問いは KomoringHeights の有界探索の問いそのもの。詰む・詰まない
-      // の両方を使う（千日手による不詰は経路に依るので使わない）
-      [this, limit, f1](Node& x, int bound) {
-        using rule_f1::Tri;
-        const MateLen len{static_cast<std::uint32_t>(bound)};
-        const auto query = tt_.BuildQuery(x);
-        const auto [disproven_len, proven_len] = query.FinalRange();
-        if (proven_len <= len) {
-          return Tri::kYes;
-        }
-        if (!f1) {
-          const auto r = ProveWithin(x, len);
-          if (r.Pn() == 0) {
-            return Tri::kYes;
-          }
-          if (r.Dn() == 0 && r.GetNodeState() == NodeState::kDisproven) {
-            return Tri::kNo;
-          }
-          return Tri::kUnknown;
-        }
-        // 不詰: 規約 F は詰むかどうかを変えない（rules.md、rule F: 長さだけを変える）。F2 で手数によらず詰まない
-        // （置換表の不詰の長さが上限、または上限の手数の有界探索の不詰。千日手による不詰は経路に依るので使わない）なら、
-        // F1 + F2 でもどの手数でも詰まない。間違った王手の「詰まない」を全幅で確かめずに済む（v2 のゲートの 3 行では、
-        // 根の間違った王手 1 つを oracle で退けるのに 175 万の問いを使っていた。KH の不詰は 437 ノード）
-        if (disproven_len >= kDepthMaxMateLen) {
-          return Tri::kNo;
-        }
-        // 小さい手数は oracle が自分で調べる。F2 で bound 手以内に詰まないと分かっていれば、探索しても詰みは出ない
-        if (bound < kF1ShortcutMinBound || len <= disproven_len) {
-          return Tri::kUnknown;
-        }
-        const auto now = Threads.nodes_searched();
-        monitor_.SetMoveLimit(std::min(limit, now + kF1ShortcutNodes));
-        const auto r = ProveWithin(x, len);
-        monitor_.SetMoveLimit(limit);
-        return r.IsFinal() && r.Pn() == 0 ? Tri::kYes : Tri::kUnknown;
-      },
-      // 予算切れ: 局面数の上限か、置換表を読む仕事の上限（越えたまま）。oracle の表引き（BuildQuery）も歩数に入る
-      [this, limit]() { return Threads.nodes_searched() >= limit || monitor_.ProbeCapHit(); },
-      // 順の手がかり: 置換表にある F2 の結果（詰まない手数、詰む手数）
-      [this](Node& x, Move m) {
-        const auto query = tt_.BuildChildQuery(x, m);
-        const auto [disproven_len, proven_len] = query.FinalRange();
-        const auto clip = [](std::uint32_t v) {
-          return static_cast<int>(std::min<std::uint32_t>(v, static_cast<std::uint32_t>(kDepthMax) + 1));
-        };
-        const int d = disproven_len == kMinus1MateLen ? -1 : clip(disproven_len.Len());
-        const int p = clip(proven_len.Len());
-        return std::make_pair(d, p);
-      },
-      f1,
-      RuleF1Caps(option_.hash_mb),
-      // 「そもそも詰まない」: 規約 F は詰むかどうかを変えないので、F2 で手数によらず詰まない局面は F でも詰まない
-      // （千日手による不詰は経路に依るので使わない）。主線の C(n) で、間違った王手を全幅で退けずに済む
-      [this, limit](Node& x) {
-        const auto query = tt_.BuildQuery(x);
-        if (query.FinalRange().first >= kDepthMaxMateLen) {
-          return true;
-        }
-        const auto now = Threads.nodes_searched();
-        monitor_.SetMoveLimit(std::min(limit, now + kF1NomateNodes));
-        const auto r = ProveWithin(x, kDepthMaxMateLen);
-        monitor_.SetMoveLimit(limit);
-        return r.IsFinal() && r.Dn() == 0 && r.GetNodeState() == NodeState::kDisproven;
-      }};
-  rule_f1::MainLine builder{oracle, kF1GraphCap};
-  auto result = builder.Solve(n, upper, len_known);
+  // 近道: 置換表、または KomoringHeights の有界探索。
+  // f1: F2 で bound 手以内に詰むと分かれば F1 + F2 でも詰む（詰まないとは言えない）。小さな予算で、7 手以上だけ。
+  // f1 でない（pv=canonical、rulef=0 / 2）: oracle の問いは KomoringHeights の有界探索の問いそのもの。詰む・詰まない
+  // の両方を使う（千日手による不詰は経路に依るので使わない）
+  // 近道 1 回の上限はそのスレッドの局面数で数える（LocalMoveLimit。1 スレッドでは共有の上限を動かしていた
+  // a600aa70 と同じところで止まる）。問いの予算 limit は全スレッドの合計
+  const rule_f1::Oracle::Shortcut shortcut = [this, f1](Node& x, int bound) {
+    using rule_f1::Tri;
+    const MateLen len{static_cast<std::uint32_t>(bound)};
+    const auto query = tt_.BuildQuery(x);
+    const auto [disproven_len, proven_len] = query.FinalRange();
+    if (proven_len <= len) {
+      return Tri::kYes;
+    }
+    if (!f1) {
+      const auto r = ProveWithin(x, len);
+      if (r.Pn() == 0) {
+        return Tri::kYes;
+      }
+      if (r.Dn() == 0 && r.GetNodeState() == NodeState::kDisproven) {
+        return Tri::kNo;
+      }
+      return Tri::kUnknown;
+    }
+    // 不詰: 規約 F は詰むかどうかを変えない（rules.md、rule F: 長さだけを変える）。F2 で手数によらず詰まない
+    // （置換表の不詰の長さが上限、または上限の手数の有界探索の不詰。千日手による不詰は経路に依るので使わない）なら、
+    // F1 + F2 でもどの手数でも詰まない。間違った王手の「詰まない」を全幅で確かめずに済む（v2 のゲートの 3 行では、
+    // 根の間違った王手 1 つを oracle で退けるのに 175 万の問いを使っていた。KH の不詰は 437 ノード）
+    if (disproven_len >= kDepthMaxMateLen) {
+      return Tri::kNo;
+    }
+    // 小さい手数は oracle が自分で調べる。F2 で bound 手以内に詰まないと分かっていれば、探索しても詰みは出ない
+    if (bound < kF1ShortcutMinBound || len <= disproven_len) {
+      return Tri::kUnknown;
+    }
+    const LocalMoveLimit local{kF1ShortcutNodes};
+    const auto r = ProveWithin(x, len);
+    return r.IsFinal() && r.Pn() == 0 ? Tri::kYes : Tri::kUnknown;
+  };
+  // 順の手がかり: 置換表にある F2 の結果（詰まない手数、詰む手数）
+  const rule_f1::Oracle::Hint hint = [this](Node& x, Move m) {
+    const auto query = tt_.BuildChildQuery(x, m);
+    const auto [disproven_len, proven_len] = query.FinalRange();
+    const auto clip = [](std::uint32_t v) {
+      return static_cast<int>(std::min<std::uint32_t>(v, static_cast<std::uint32_t>(kDepthMax) + 1));
+    };
+    const int d = disproven_len == kMinus1MateLen ? -1 : clip(disproven_len.Len());
+    const int p = clip(proven_len.Len());
+    return std::make_pair(d, p);
+  };
+  // 「そもそも詰まない」: 規約 F は詰むかどうかを変えないので、F2 で手数によらず詰まない局面は F でも詰まない
+  // （千日手による不詰は経路に依るので使わない）。主線の C(n) で、間違った王手を全幅で退けずに済む
+  const rule_f1::Oracle::Nomate nomate = [this](Node& x) {
+    const auto query = tt_.BuildQuery(x);
+    if (query.FinalRange().first >= kDepthMaxMateLen) {
+      return true;
+    }
+    const LocalMoveLimit local{kF1NomateNodes};
+    const auto r = ProveWithin(x, kDepthMaxMateLen);
+    return r.IsFinal() && r.Dn() == 0 && r.GetNodeState() == NodeState::kDisproven;
+  };
+
+  // threads=N: oracle の表をスレッドの間で分け合う（1 スレッドなら区画 1 つ、鍵なし: a600aa70 と同じ）
+  const auto threads = static_cast<std::size_t>(Threads.size());
+  rule_f1::OracleShared shared{RuleF1Caps(option_.hash_mb), threads > 1 ? kF1Shards : 1};
+  // スレッド 0 の答えが問いの答え。ほかのスレッドは同じ組み立てを自分の根の写しで走らせて、表に正確な事実を足すだけ
+  // （答えは捨てる）。スレッド 0 が終われば止まる
+  std::atomic<bool> main_done{false};
+  rule_f1::Result result;
+  const auto helper = [&](Position& pos) {
+    Node x{pos, is_root_or_node};
+    rule_f1::Oracle oracle{
+        0, shortcut,
+        // 予算切れ: スレッド 0 が終えたか、全スレッドの局面数が問いの予算に達した
+        [&main_done, limit]() { return main_done.load(std::memory_order_relaxed) || Threads.nodes_searched() >= limit; },
+        hint, f1, RuleF1Caps(option_.hash_mb), nomate, &shared};
+    rule_f1::MainLine builder{oracle, kF1GraphCap};
+    (void)builder.Solve(x, upper, len_known);
+  };
+  const auto main = [&]() {
+    rule_f1::Oracle oracle{
+        0, shortcut,
+        // 予算切れ: 局面数の上限か、置換表を読む仕事の上限（越えたまま）。oracle の表引き（BuildQuery）も歩数に入る
+        [this, limit]() { return Threads.nodes_searched() >= limit || monitor_.ProbeCapHit(); },
+        hint, f1, RuleF1Caps(option_.hash_mb), nomate, &shared};
+    rule_f1::MainLine builder{oracle, kF1GraphCap};
+    result = builder.Solve(n, upper, len_known);
+    main_done.store(true, std::memory_order_relaxed);
+  };
+  RunWithHelpers(helper, main);
   pv_search_ = false;
   nodes_out = Threads.nodes_searched() - start;
   return result;

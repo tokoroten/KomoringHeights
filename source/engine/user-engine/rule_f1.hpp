@@ -44,6 +44,9 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <atomic>
+#include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -235,6 +238,185 @@ struct OracleCaps {
   std::size_t moves{1U << 18};  ///< 局面ごとの手の一覧（1 エントリ約 160 バイト）
 };
 
+/// oracle の表の 1 エントリ: 詰むと分かった最小の手数、詰まないと分かった最大の手数（どちらも正確な事実）
+struct OracleEntry {
+  int mate_min{std::numeric_limits<int>::max()};
+  int refuted_max{-1};
+  int pure_min{std::numeric_limits<int>::max()};  ///< 純粋に詰むと分かった最小の手数
+};
+
+/**
+ * @brief TSUME fork（2026-12-06、threads=N の主線）: oracle の表・純粋な詰みの優越・手の一覧を、スレッドの間で分け合う。
+ *
+ * 表に入るのは「b 手以内に詰む」「b 手以内に詰まない」という正確な事実だけなので、どのスレッドが書いても、どのスレッドの
+ * 答えも変わらない（費用だけが変わる）。shards = 1 は 1 スレッド用で、鍵を取らず、上限で全部を消す（a600aa70 と同じ）。
+ * shards > 1 は鍵（mutex）を区画ごとに持ち、上限も区画ごと（区画がいっぱいなら区画を消す）。調べている最中の局面の印
+ * （busy）は shards > 1 だけで使う（ABDADA の後回し）。
+ */
+class OracleShared {
+ public:
+  using MoveVec = std::vector<Move>;
+  /// 優越の表が覚える盤面の数の上限（超えたら空にする）。Rust の DOMINANCE_BOARD_CAP と同じ
+  static constexpr std::size_t kDominanceBoards = (std::size_t{1} << 17) / 8 * 7;
+  /// 盤面ごとに覚える (攻方の持ち駒, 純粋に詰む最小の手数) の数（古いものから捨てる）。Rust と同じ
+  static constexpr std::size_t kDominanceEntries = 32;
+
+  explicit OracleShared(OracleCaps caps = OracleCaps{}, std::size_t shards = 1)
+      : shards_(std::max<std::size_t>(shards, 1)) {
+    const std::size_t s = shards_.size();
+    if (s > 1) {
+      busy_ = std::make_unique<std::atomic<std::uint32_t>[]>(kBusySlots);
+      for (std::size_t i = 0; i < kBusySlots; ++i) {
+        busy_[i].store(0, std::memory_order_relaxed);
+      }
+    }
+    table_cap_ = std::max<std::size_t>(caps.table / s, 1);
+    moves_cap_ = std::max<std::size_t>(caps.moves / s, 1);
+    dominance_cap_ = std::max<std::size_t>(kDominanceBoards / s, 1);
+  }
+  OracleShared(const OracleShared&) = delete;
+  OracleShared& operator=(const OracleShared&) = delete;
+
+  bool Concurrent() const { return shards_.size() > 1; }
+
+  /// key の表のエントリ（無ければ false）
+  bool Find(Key key, OracleEntry& out) {
+    auto& sh = ShardOf(key);
+    ReadGuard g{sh, Concurrent()};
+    const auto it = sh.table.find(key);
+    if (it == sh.table.end()) {
+      return false;
+    }
+    out = it->second;
+    return true;
+  }
+
+  /// key のエントリを fn で書き換える（無ければ作る。区画がいっぱいなら先に空にする）
+  template <typename F>
+  void Update(Key key, F&& fn) {
+    auto& sh = ShardOf(key);
+    Guard g{sh, Concurrent()};
+    if (sh.table.size() >= table_cap_ && sh.table.find(key) == sh.table.end()) {
+      sh.table.clear();  // 上限: 空にして続ける（1 スレッドでは決定的）
+    }
+    fn(sh.table[key]);
+  }
+
+  /// 盤面 board で、持ち駒 hand 以下の持ち駒で bound 手以内に純粋に詰むと分かっているか
+  bool Dominated(Key board, Hand hand, int bound) {
+    auto& sh = ShardOf(board);
+    ReadGuard g{sh, Concurrent()};
+    if (const auto d = sh.dominance.find(board); d != sh.dominance.end()) {
+      for (const auto& [held, b] : d->second) {
+        if (b <= bound && hand_is_equal_or_superior(hand, held)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  void RecordDominance(Key board, Hand hand, int bound) {
+    auto& sh = ShardOf(board);
+    Guard g{sh, Concurrent()};
+    if (sh.dominance.size() >= dominance_cap_ && sh.dominance.find(board) == sh.dominance.end()) {
+      sh.dominance.clear();
+    }
+    auto& entries = sh.dominance[board];
+    for (auto& [held, b] : entries) {
+      if (held == hand) {
+        b = std::min(b, bound);
+        return;
+      }
+    }
+    if (entries.size() >= kDominanceEntries) {
+      entries.erase(entries.begin());
+    }
+    entries.emplace_back(hand, bound);
+  }
+
+  std::shared_ptr<const MoveVec> FindMoves(Key key) {
+    auto& sh = ShardOf(key);
+    ReadGuard g{sh, Concurrent()};
+    const auto it = sh.moves.find(key);
+    return it == sh.moves.end() ? nullptr : it->second;
+  }
+
+  void InsertMoves(Key key, std::shared_ptr<const MoveVec> moves) {
+    auto& sh = ShardOf(key);
+    Guard g{sh, Concurrent()};
+    if (sh.moves.size() >= moves_cap_) {
+      sh.moves.clear();  // 呼び手の持つ shared_ptr は生きたまま
+    }
+    sh.moves.emplace(key, std::move(moves));
+  }
+
+  bool HasMoves(Key key) {
+    auto& sh = ShardOf(key);
+    ReadGuard g{sh, Concurrent()};
+    return sh.moves.find(key) != sh.moves.end();
+  }
+
+  /// 局面 key を調べ始めた / 調べ終えた（shards > 1 だけ。ABDADA）。鍵の要らない数の表（2^16 枠、鍵の衝突は
+  /// 「調べている最中」と見えるだけで、後回しにする順が変わるだけ）
+  void Enter(Key key) { busy_[BusySlot(key)].fetch_add(1, std::memory_order_relaxed); }
+  void Leave(Key key) { busy_[BusySlot(key)].fetch_sub(1, std::memory_order_relaxed); }
+  /// どれかのスレッドが局面 key を調べている最中か
+  bool Busy(Key key) const { return busy_[BusySlot(key)].load(std::memory_order_relaxed) != 0; }
+
+ private:
+  static constexpr std::size_t kBusySlots = std::size_t{1} << 16;
+  static std::size_t BusySlot(Key key) {
+    const auto k = static_cast<std::uint64_t>(key);
+    return static_cast<std::size_t>((k ^ (k >> 29)) & (kBusySlots - 1));
+  }
+
+  struct Shard {
+    std::shared_mutex mu;
+    std::unordered_map<Key, OracleEntry> table;
+    std::unordered_map<Key, std::vector<std::pair<Hand, int>>> dominance;
+    std::unordered_map<Key, std::shared_ptr<const MoveVec>> moves;
+  };
+  struct ReadGuard {
+    Shard& sh;
+    bool on;
+    ReadGuard(Shard& s, bool lock) : sh{s}, on{lock} {
+      if (on) {
+        sh.mu.lock_shared();
+      }
+    }
+    ~ReadGuard() {
+      if (on) {
+        sh.mu.unlock_shared();
+      }
+    }
+  };
+  struct Guard {
+    Shard& sh;
+    bool on;
+    Guard(Shard& s, bool lock) : sh{s}, on{lock} {
+      if (on) {
+        sh.mu.lock();
+      }
+    }
+    ~Guard() {
+      if (on) {
+        sh.mu.unlock();
+      }
+    }
+  };
+  Shard& ShardOf(Key key) {
+    // 鍵の上位ビットで区画を選ぶ（unordered_map は下位ビットを使う）
+    return shards_[shards_.size() == 1 ? 0 : static_cast<std::size_t>((static_cast<std::uint64_t>(key) >> 40) % shards_.size())];
+  }
+
+  std::vector<Shard> shards_;
+  std::unique_ptr<std::atomic<std::uint32_t>[]> busy_;  ///< shards > 1 だけ
+  std::size_t table_cap_{1};
+  std::size_t moves_cap_{1};
+  std::size_t dominance_cap_{1};
+};
+
 /// 規約 F（F1 + F2）での「b 手以内に詰むか」の oracle（Rust `Solver::oracle`）
 class Oracle {
  public:
@@ -260,14 +442,16 @@ class Oracle {
          Hint hint = {},
          bool f1 = true,
          Caps caps = Caps{},
-         Nomate nomate = {})
+         Nomate nomate = {},
+         OracleShared* shared = nullptr)
       : budget_{node_budget},
         shortcut_{std::move(shortcut)},
         stop_{std::move(stop)},
         hint_{std::move(hint)},
         f1_{f1},
-        caps_{caps},
-        nomate_{std::move(nomate)} {}
+        nomate_{std::move(nomate)},
+        own_{shared == nullptr ? std::make_unique<OracleShared>(caps, 1) : nullptr},
+        shared_{shared == nullptr ? own_.get() : shared} {}
 
   bool F1() const { return f1_; }
 
@@ -279,10 +463,7 @@ class Oracle {
     if (!nomate_(n)) {
       return false;
     }
-    if (table_.size() >= caps_.table && table_.find(n.GetKey()) == table_.end()) {
-      table_.clear();
-    }
-    table_[n.GetKey()].refuted_max = std::numeric_limits<int>::max() - 1;
+    shared_->Update(n.GetKey(), [](OracleEntry& e) { e.refuted_max = std::numeric_limits<int>::max() - 1; });
     return true;
   }
 
@@ -301,13 +482,13 @@ class Oracle {
       return Tri::kUnknown;  // 深さの上限: 答えない（表にも入れない）
     }
     const Key key = n.GetKey();
-    auto it = table_.find(key);
-    if (it != table_.end()) {
-      if (bound >= it->second.mate_min) {
-        pure_ = bound >= it->second.pure_min;
+    OracleEntry found;
+    if (shared_->Find(key, found)) {
+      if (bound >= found.mate_min) {
+        pure_ = bound >= found.pure_min;
         return Tri::kYes;
       }
-      if (bound <= it->second.refuted_max) {
+      if (bound <= found.refuted_max) {
         return Tri::kNo;
       }
     }
@@ -315,13 +496,13 @@ class Oracle {
     // 攻方の持ち駒が同じか多い局面が b' <= bound 手以内に純粋に詰むなら、この局面も bound 手以内に詰む
     const Key board = n.BoardKey();
     const Hand hand = n.OrHand();
-    if (const auto d = dominance_.find(board); d != dominance_.end()) {
-      for (const auto& [held, b] : d->second) {
-        if (b <= bound && hand_is_equal_or_superior(hand, held)) {
-          pure_ = true;
-          return Tri::kYes;
-        }
-      }
+    if (shared_->Dominated(board, hand, bound)) {
+      pure_ = true;
+      return Tri::kYes;
+    }
+    const bool concurrent = shared_->Concurrent();
+    if (concurrent && unwind_level_ >= 0) {
+      return Tri::kUnknown;  // 祖先の答えをほかのスレッドが出した: そこまで戻る（新しい仕事を始めない）
     }
     if ((budget_ != 0 && nodes_ >= budget_) || (stop_ && stop_())) {
       exhausted_ = true;
@@ -329,21 +510,40 @@ class Oracle {
     }
     ++nodes_;
     pure_ = false;
-    const Tri r = n.IsOrNode() ? Attack(n, bound) : Defense(n, bound);
+    if (concurrent) {
+      if ((++tick_ & kAncestorCheckMask) == 0 && AncestorResolved()) {
+        return Tri::kUnknown;
+      }
+      shared_->Enter(key);  // ほかのスレッドはこの局面を後回しにする（ABDADA）
+      path_.emplace_back(key, bound);
+    }
+    Tri r = n.IsOrNode() ? Attack(n, bound) : Defense(n, bound);
+    if (concurrent) {
+      path_.pop_back();
+      shared_->Leave(key);
+      if (unwind_level_ == static_cast<int>(path_.size())) {
+        // この局面がほかのスレッドに答えられた祖先: 覚えておいた答え（正確な事実）を返して、戻るのをやめる
+        if (r == Tri::kUnknown) {
+          r = unwind_answer_;
+          pure_ = unwind_pure_;
+        }
+        unwind_level_ = -1;
+      }
+    }
     const bool pure = r == Tri::kYes && pure_;
     if (r != Tri::kUnknown) {
-      if (table_.size() >= caps_.table && table_.find(key) == table_.end()) {
-        table_.clear();  // 上限: 空にして続ける（決定的）
-      }
-      auto& e = table_[key];
-      if (r == Tri::kYes) {
-        e.mate_min = std::min(e.mate_min, bound);
-        if (pure) {
-          e.pure_min = std::min(e.pure_min, bound);
-          RecordDominance(board, hand, bound);
+      shared_->Update(key, [&](OracleEntry& e) {
+        if (r == Tri::kYes) {
+          e.mate_min = std::min(e.mate_min, bound);
+          if (pure) {
+            e.pure_min = std::min(e.pure_min, bound);
+          }
+        } else {
+          e.refuted_max = std::max(e.refuted_max, bound);
         }
-      } else {
-        e.refuted_max = std::max(e.refuted_max, bound);
+      });
+      if (r == Tri::kYes && pure) {
+        shared_->RecordDominance(board, hand, bound);
       }
     }
     pure_ = pure;
@@ -369,32 +569,84 @@ class Oracle {
   }
 
  private:
-  struct Entry {
-    int mate_min{std::numeric_limits<int>::max()};
-    int refuted_max{-1};
-    int pure_min{std::numeric_limits<int>::max()};  ///< 純粋に詰むと分かった最小の手数
-  };
-
-  /// 盤面ごとに覚える (攻方の持ち駒, 純粋に詰む最小の手数) の数（古いものから捨てる）。Rust と同じ
-  static constexpr std::size_t kDominanceEntries = 32;
-  /// 優越の表が覚える盤面の数の上限（超えたら空にする）。Rust の DOMINANCE_BOARD_CAP と同じ
-  static constexpr std::size_t kDominanceBoards = (std::size_t{1} << 17) / 8 * 7;
-
-  void RecordDominance(Key board, Hand hand, int bound) {
-    if (dominance_.size() >= kDominanceBoards && dominance_.find(board) == dominance_.end()) {
-      dominance_.clear();
+  /// 子の順 order で visit(i) する（visit が true で打ち切り）。1 スレッドでは order のまま。
+  /// threads=N（shards > 1）では、ほかのスレッドが調べている最中の子を後回しにし（ABDADA）、子を調べる前ごとに
+  /// この局面 n の bound の答えが表に入っていないかを見る。ほかのスレッドが答えを出していればそれを返す（純粋かどうかは
+  /// resolved_pure_）。表の答えは正確なので、どのスレッドの答えでも同じ。kUnknown なら最後まで自分で調べた
+  template <typename Visit>
+  Tri Visit2(Node& n, const MoveVec& moves, const std::vector<std::size_t>& order, int bound, Visit&& visit) {
+    // visit の中の Visit2（子孫）が立てた印は、ここで消す（この局面の答えはこの局面の抜け方だけで決まる）
+    if (!shared_->Concurrent()) {
+      for (const auto i : order) {
+        if (visit(i)) {
+          break;
+        }
+      }
+      visit_aborted_ = false;
+      return Tri::kUnknown;
     }
-    auto& entries = dominance_[board];
-    for (auto& [held, b] : entries) {
-      if (held == hand) {
-        b = std::min(b, bound);
-        return;
+    const Key key = n.GetKey();
+    const auto resolved = [&]() {
+      bool pure = false;
+      const Tri t = Known(key, bound, &pure);
+      resolved_pure_ = pure;
+      return t;
+    };
+    std::vector<std::size_t> later;
+    for (const auto i : order) {
+      if (shared_->Busy(n.KeyAfter(moves[i]))) {
+        later.push_back(i);
+        continue;
+      }
+      if (const Tri t = resolved(); t != Tri::kUnknown) {
+        visit_aborted_ = false;
+        return t;
+      }
+      if (visit(i)) {
+        visit_aborted_ = false;
+        return Tri::kUnknown;
+      }
+      if (unwind_level_ >= 0) {
+        // 祖先へ戻る途中: 残りの子を調べていないので、ここまでの途中の答え（攻方の kNo、玉方の kYes）は事実ではない。
+        // 呼び手は kUnknown を返す（表にも入れない）
+        visit_aborted_ = true;
+        return Tri::kUnknown;
       }
     }
-    if (entries.size() >= kDominanceEntries) {
-      entries.erase(entries.begin());
+    for (const auto i : later) {
+      if (const Tri t = resolved(); t != Tri::kUnknown) {
+        visit_aborted_ = false;
+        return t;
+      }
+      if (visit(i)) {
+        visit_aborted_ = false;
+        return Tri::kUnknown;
+      }
+      if (unwind_level_ >= 0) {
+        // 祖先へ戻る途中: 残りの子を調べていないので、ここまでの途中の答え（攻方の kNo、玉方の kYes）は事実ではない。
+        // 呼び手は kUnknown を返す（表にも入れない）
+        visit_aborted_ = true;
+        return Tri::kUnknown;
+      }
     }
-    entries.emplace_back(hand, bound);
+    visit_aborted_ = false;
+    return Tri::kUnknown;
+  }
+
+  /// threads=N: 調べている道の祖先（根に近い順）のどれかの答えが表に入っていれば、その祖先まで戻る印を付ける。
+  /// 答えは覚えておく（表から消えても、戻った先で使える）
+  bool AncestorResolved() {
+    for (std::size_t j = 0; j < path_.size(); ++j) {
+      bool pure = false;
+      const Tri t = Known(path_[j].first, path_[j].second, &pure);
+      if (t != Tri::kUnknown) {
+        unwind_level_ = static_cast<int>(j);
+        unwind_answer_ = t;
+        unwind_pure_ = pure;
+        return true;
+      }
+    }
+    return false;
   }
 
   Tri Child(Node& n, Move m, int bound) {
@@ -405,19 +657,19 @@ class Oracle {
   }
 
   /// 表だけで分かる答え（分からなければ kUnknown）
-  Tri Known(Key key, int bound, bool* pure = nullptr) const {
+  Tri Known(Key key, int bound, bool* pure = nullptr) {
     if (bound < 0) {
       return Tri::kNo;
     }
-    const auto it = table_.find(key);
-    if (it != table_.end()) {
-      if (bound >= it->second.mate_min) {
+    OracleEntry e;
+    if (shared_->Find(key, e)) {
+      if (bound >= e.mate_min) {
         if (pure != nullptr) {
-          *pure = bound >= it->second.pure_min;
+          *pure = bound >= e.pure_min;
         }
         return Tri::kYes;
       }
-      if (bound <= it->second.refuted_max) {
+      if (bound <= e.refuted_max) {
         return Tri::kNo;
       }
     }
@@ -427,14 +679,11 @@ class Oracle {
   /// 局面の手（USI の順）。局面ごとに覚える（手生成と F2 の無駄合の判定は重い）
   std::shared_ptr<const MoveVec> Moves(Node& n) {
     const Key key = n.GetKey();
-    if (const auto it = moves_.find(key); it != moves_.end()) {
-      return it->second;
-    }
-    if (moves_.size() >= caps_.moves) {
-      moves_.clear();  // 呼び手の持つ shared_ptr は生きたまま
+    if (auto found = shared_->FindMoves(key)) {
+      return found;
     }
     auto moves = std::make_shared<const MoveVec>(SortedMoveList(n));
-    moves_.emplace(key, moves);
+    shared_->InsertMoves(key, moves);
     return moves;
   }
 
@@ -500,7 +749,7 @@ class Oracle {
     }
     Tri result = Tri::kNo;
     bool pure = false;
-    for (const auto i : Order(n, moves, true, bound)) {
+    const Tri other = Visit2(n, moves, Order(n, moves, true, bound), bound, [&](std::size_t i) {
       if (bound == 1 && KingEscapesAfter(n.Pos(), moves[i])) {
 #if defined(KOMORI_VERIFY_ESCAPE)
         if (Child(n, moves[i], 0) == Tri::kYes) {
@@ -508,13 +757,21 @@ class Oracle {
           std::abort();
         }
 #endif
-        continue;  // 王手のあと玉が逃げられる: 0 手では詰まない
+        return false;  // 王手のあと玉が逃げられる: 0 手では詰まない
       }
       result = Or3(result, Child(n, moves[i], bound - 1));
       if (result == Tri::kYes) {
         pure = pure_;
-        break;
+        return true;
       }
+      return false;
+    });
+    if (other != Tri::kUnknown) {
+      pure_ = resolved_pure_;
+      return other;
+    }
+    if (visit_aborted_) {
+      return Tri::kUnknown;
     }
     pure_ = pure;
     return result;
@@ -532,7 +789,7 @@ class Oracle {
 
   Tri Defense(Node& n, int bound) {
     // 0 手: 盤上の駒を動かす応手があれば詰みではない（Rust `oracle_defense` と同じ近道。応手の一覧と F2 の判定を省く）
-    if (bound <= 0 && moves_.find(n.GetKey()) == moves_.end()) {
+    if (bound <= 0 && !shared_->HasMoves(n.GetKey())) {
       if (HasLegalBoardMove(n.Pos())) {
         return Tri::kNo;
       }
@@ -597,12 +854,17 @@ class Oracle {
       }
       Tri result = Tri::kYes;
       bool pure = true;
-      for (const auto i : Order(n, replies, false, bound)) {
+      const Tri other = Visit2(n, replies, Order(n, replies, false, bound), bound, [&](std::size_t i) {
         result = And3(result, Child(n, replies[i], bound - 1));
         pure = pure && pure_;
-        if (result == Tri::kNo) {
-          break;
-        }
+        return result == Tri::kNo;
+      });
+      if (other != Tri::kUnknown) {
+        pure_ = resolved_pure_;
+        return other;
+      }
+      if (visit_aborted_) {
+        return Tri::kUnknown;
       }
       // F2 が応手を除いていたら純粋でない
       pure_ = result == Tri::kYes && pure && MoveList<LEGAL_ALL>(n.Pos()).size() == replies.size();
@@ -626,16 +888,24 @@ class Oracle {
         return Tri::kNo;
       }
     }
-    for (const auto i : Order(n, replies, false, bound)) {
+    const Tri other = Visit2(n, replies, Order(n, replies, false, bound), bound, [&](std::size_t i) {
       const Move m = replies[i];
       if (line.Interposes(m)) {
-        continue;
+        return false;
       }
       result = And3(result, Child(n, m, bound - 1));
       pure = pure && pure_;
-      if (result == Tri::kNo) {
-        return Tri::kNo;
-      }
+      return result == Tri::kNo;
+    });
+    if (other != Tri::kUnknown) {
+      pure_ = resolved_pure_;
+      return other;
+    }
+    if (visit_aborted_) {
+      return Tri::kUnknown;
+    }
+    if (result == Tri::kNo) {
+      return Tri::kNo;
     }
     const int q = bound & ~1;
     bool have_witness = false;
@@ -688,17 +958,28 @@ class Oracle {
   Stop stop_;
   Hint hint_;
   bool f1_;
-  Caps caps_;
   Nomate nomate_;
+  /// 表（1 スレッドなら自分のもの、threads=N ならスレッドの間で分け合うもの）
+  std::unique_ptr<OracleShared> own_;
+  OracleShared* shared_;
   /// 最後に返した kYes が純粋な詰みか（無駄合を 1 つも除かずに示した詰み）
   bool pure_{false};
-  /// 純粋な詰みの優越の表: 盤面（手番込み）→ (攻方の持ち駒, 純粋に詰む最小の手数)
-  std::unordered_map<Key, std::vector<std::pair<Hand, int>>> dominance_;
-  std::unordered_map<Key, std::shared_ptr<const MoveVec>> moves_;
+  /// Visit2 がほかのスレッドの答えを返したとき、それが純粋な詰みか
+  bool resolved_pure_{false};
+  /// Visit2 が祖先へ戻るために子を調べ残して抜けた（呼び手は kUnknown を返す）
+  bool visit_aborted_{false};
+  /// threads=N: 調べている道（局面、手数）。祖先の答えを確かめる（AncestorResolved）
+  std::vector<std::pair<Key, int>> path_;
+  /// threads=N: 祖先を確かめる間隔（Mate の呼び出し 256 回に 1 回）
+  static constexpr std::uint32_t kAncestorCheckMask = 255;
+  std::uint32_t tick_{0};
+  /// threads=N: ほかのスレッドが答えを出した祖先の path_ の位置（-1 なら無し）、その答え
+  int unwind_level_{-1};
+  Tri unwind_answer_{Tri::kUnknown};
+  bool unwind_pure_{false};
   std::uint64_t nodes_{0};
   bool exhausted_{false};
   bool depth_cutoff_{false};
-  std::unordered_map<Key, Entry> table_;
 };
 
 /// MainLine の答え

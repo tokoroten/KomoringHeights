@@ -5,6 +5,9 @@
 #define KOMORI_KOMORING_HEIGHTS_HPP_
 
 #include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <vector>
 
 #include "rule_f1.hpp"
@@ -108,7 +111,22 @@ class KomoringHeights {
                               bool len_known = false,
                               bool nomate_first = false);
 
+  /**
+   * @brief TSUME fork（2026-12-06）: threads=N で、スレッド 0 以外が探索を終えたあとに待つ場所
+   * @param root そのスレッドの根の局面（スレッド 0 の根と同じ局面の、そのスレッドの写し）
+   *
+   * スレッド 0 が手順の組み立て（RuleF1Solve）を手伝わせるあいだ、その仕事をする。EndPostSearch() で戻る。
+   */
+  void HelperLoop(Position& root);
+  /// TSUME fork: スレッド 0 が探索のあとに呼ぶ。ほかのスレッドの探索を止め、全員が HelperLoop に来るまで待つ
+  void BeginPostSearch();
+  /// TSUME fork: スレッド 0 が Thread::search を抜ける前に必ず呼ぶ。HelperLoop で待つスレッドを帰す
+  void EndPostSearch();
+
  private:
+  /// TSUME fork: HelperLoop のスレッドに job を配り、スレッド 0 が main() を終えたら止めて、全員が抜けるまで待つ
+  void RunWithHelpers(const std::function<void(Position&)>& job, const std::function<void()>& main);
+
   /**
    * @brief 詰み手順を探す
    * @param n 現局面
@@ -222,6 +240,15 @@ class KomoringHeights {
   Score score_{};  ///< 現在の探索評価値。余詰探索中に CurrentInfo() で取得できるようにここにおいておく
 
   PvList pv_list_;  ///< 各手に対する PV の一覧
+
+  /// TSUME fork: threads=N の手伝い（HelperLoop）の状態
+  std::mutex helper_mu_;
+  std::condition_variable helper_cv_;
+  std::uint32_t helpers_parked_{0};      ///< HelperLoop に来ているスレッドの数
+  std::uint64_t helper_gen_{0};          ///< 配った仕事の番号
+  std::uint32_t helpers_done_{0};        ///< いまの仕事を終えたスレッドの数
+  bool helpers_released_{false};         ///< EndPostSearch で帰した
+  std::function<void(Position&)> helper_job_;
 };
 }  // namespace komori
 

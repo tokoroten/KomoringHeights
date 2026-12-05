@@ -50,6 +50,35 @@ constexpr std::uint64_t HashfullCheckInterval(std::uint64_t capacity) noexcept {
 }
 }  // namespace detail
 
+/// TSUME fork（2026-12-06、threads=N の主線）: このスレッドの探索の、自分の局面数での上限（UINT64_MAX なら無し）。
+/// 手順の組み立て（RuleF1Solve）の近道が KomoringHeights の探索 1 回を小さく抑えるのに使う。共有の上限
+/// （SetMoveLimit）を動かすと、ほかのスレッドの探索まで止まり、スレッド 0 以外では効かないため
+inline thread_local std::uint64_t tl_local_move_limit = std::numeric_limits<std::uint64_t>::max();
+
+/// スレッド 0 以外が共有の上限を確かめる間隔の数え
+inline thread_local std::uint32_t tl_limit_tick = 0;
+
+/// このスレッドが進めた局面の数（Position::do_move が数える Thread::nodes）
+inline std::uint64_t OwnMoveCount() {
+  return Threads[tl_thread_id]->nodes.load(std::memory_order_relaxed);
+}
+
+/// tl_local_move_limit を、いまの自分の局面数 + nodes にする（抜けるときに戻す）
+class LocalMoveLimit {
+ public:
+  explicit LocalMoveLimit(std::uint64_t nodes) : saved_{tl_local_move_limit} {
+    const auto now = OwnMoveCount();
+    const auto max = std::numeric_limits<std::uint64_t>::max();
+    tl_local_move_limit = nodes > max - now ? max : now + nodes;
+  }
+  ~LocalMoveLimit() { tl_local_move_limit = saved_; }
+  LocalMoveLimit(const LocalMoveLimit&) = delete;
+  LocalMoveLimit& operator=(const LocalMoveLimit&) = delete;
+
+ private:
+  std::uint64_t saved_;
+};
+
 /**
  * @brief 探索局面数を観測して nps を計算したり探索中断の判断をしたりするクラス。
  */
@@ -88,6 +117,7 @@ class SearchMonitor {
     print_alarm_.Start(pv_interval);
     stop_check_.Start(100);
     stop_.store(false, std::memory_order_release);
+    helpers_stop_.store(false, std::memory_order_release);
     probe_capped_ = false;
     line_probe_capped_ = false;
     StartProbePhase();
@@ -176,11 +206,21 @@ class SearchMonitor {
     stop_.store(false, std::memory_order_release);
   }
 
+  /// TSUME fork: スレッド 0 以外の探索を止める / 止めるのをやめる（スレッド 0 の探索は止めない）。threads=N で、
+  /// 探索のあとスレッド 0 が手順の組み立てに移るとき、ほかのスレッドを探索から呼び戻すのに使う
+  void StopHelpers(bool stop) { helpers_stop_.store(stop, std::memory_order_release); }
+
   /// 今すぐ探索をやめるべきなら true
   bool ShouldStop() {
     const auto stop = stop_.load(std::memory_order_acquire);
     if (tl_thread_id != 0) {
-      return stop || Threads.stop;
+      // 問いの局面数の上限（全スレッドの合計）は、ほかのスレッドも 64 回に 1 回確かめる（スレッド 0 が気づくのを待つと、
+      // 手順の組み立ての手伝いの近道の探索が予算を越えて走る。Codex のレビュー 2026-12-06 の指摘 1）
+      return stop || Threads.stop || helpers_stop_.load(std::memory_order_acquire) || LocalLimitHit() ||
+             (exact_move_limit_ && (++tl_limit_tick & 63) == 0 && MoveCount() >= move_limit_);
+    } else if (LocalLimitHit()) {
+      // TSUME fork: このスレッドの局面数の上限（近道 1 回の上限）。stop_ には残さない
+      return true;
     } else if (stop) {
       // tick 状態に関係なく stop_ なら終了。
       return true;
@@ -267,7 +307,12 @@ class SearchMonitor {
   bool probe_capped_{false};          ///< TSUME fork: この問い（NewSearch から）で上限を越えたことがある
   bool line_phase_{false};            ///< TSUME fork: 今は手順の組み立て（RuleF1Solve）の段か
   bool line_probe_capped_{false};     ///< TSUME fork: 手順の組み立ての段で上限を越えたことがある
+  static bool LocalLimitHit() {
+    return tl_local_move_limit != std::numeric_limits<std::uint64_t>::max() && OwnMoveCount() >= tl_local_move_limit;
+  }
+
   alignas(64) std::atomic<bool> stop_;  ///< 探索中止状態かどうか
+  std::atomic<bool> helpers_stop_{false};  ///< TSUME fork: スレッド 0 以外の探索を止める（StopHelpers）
   std::atomic<Depth> max_depth_;        ///< 最大探索深さ
 };
 }  // namespace komori
