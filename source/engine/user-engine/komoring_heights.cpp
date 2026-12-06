@@ -611,7 +611,7 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
   pv_search_ = true;
   if (f1 && nomate_first && upper >= kF1RootNomateMinBound) {
     // 根が F2 で手数によらず詰まない（千日手による不詰は経路に依るので使わない）なら、F1 + F2 でもどの手数でも詰まない
-    bool nomate = tt_.BuildQuery(n).FinalRange().first >= kDepthMaxMateLen;
+    bool nomate = tt_.BuildQuery(n).FinalRangeWithoutRepetition().first >= kDepthMaxMateLen;
     if (!nomate) {
       monitor_.SetMoveLimit(std::min(limit, start + kF1RootNomateNodes));
       const auto r = ProveWithin(n, kDepthMaxMateLen);
@@ -636,7 +636,7 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
         using rule_f1::Tri;
         const MateLen len{static_cast<std::uint32_t>(bound)};
         const auto query = tt_.BuildQuery(x);
-        const auto [disproven_len, proven_len] = query.FinalRange();
+        const auto [disproven_len, proven_len] = query.FinalRangeWithoutRepetition();
         if (proven_len <= len) {
           return Tri::kYes;
         }
@@ -686,7 +686,7 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
       // （千日手による不詰は経路に依るので使わない）。主線の C(n) で、間違った王手を全幅で退けずに済む
       [this, limit](Node& x) {
         const auto query = tt_.BuildQuery(x);
-        if (query.FinalRange().first >= kDepthMaxMateLen) {
+        if (query.FinalRangeWithoutRepetition().first >= kDepthMaxMateLen) {
           return true;
         }
         const auto now = Threads.nodes_searched();

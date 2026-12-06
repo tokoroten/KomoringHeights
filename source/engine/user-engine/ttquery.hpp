@@ -232,6 +232,26 @@ class Query {
   }
 
   /**
+   * @brief TSUME fork（2026-12-06）: FinalRange() から千日手の表（経路に依る不詰）を除いたもの。
+   *
+   * FinalRange() は、この経路（path key）で千日手と分かった不詰の手数も最長不詰手数に混ぜる。その不詰は経路に依る
+   * （同じ局面でも別の経路からは詰む）ので、局面だけの事実として使う rule_f1 の近道（「F2 でどの手数でも詰まない」）
+   * には使えない。解のグラフの組み立てで見つかった（docs/tsume/graph.md §4.2）。
+   */
+  std::pair<MateLen, MateLen> FinalRangeWithoutRepetition() const noexcept {
+    MateLen disproven_len = kMinus1MateLen;
+    MateLen proven_len = kDepthMaxPlus1MateLen;
+    std::size_t steps = 0;
+    for (auto itr = initial_entry_pointer_; !itr->IsNull() && steps < itr.Size(); ++itr, ++steps) {
+      const std::shared_lock lock(*itr);
+      if (itr->IsFor(board_key_)) {
+        itr->UpdateFinalRange(hand_, disproven_len, proven_len);
+      }
+    }
+    return {MateLen{disproven_len}, MateLen{proven_len}};
+  }
+
+  /**
    * @brief TSUME fork: 持ち駒が完全に一致するエントリだけを見た (最長不詰手数, 最短詰み手数)。
    * 盤面と攻め方の持ち駒が同じなら局面は同じ（駒の総数は一定）なので、探索が実際に訪れた局面の値になる。
    * エントリが無ければ (kMinus1MateLen, kDepthMaxPlus1MateLen)。`visited` にはエントリがあったかを書く。
