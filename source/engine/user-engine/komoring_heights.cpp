@@ -672,7 +672,8 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
                                              std::uint64_t& nodes_out,
                                              bool f1,
                                              bool len_known,
-                                             bool nomate_first) {
+                                             bool nomate_first,
+                                             rule_f1::GraphRequest* graph) {
   auto& nn = const_cast<Position&>(root);
   Node n{nn, is_root_or_node};
   // ノード数は KomoringHeights と同じ数え方（局面を進めた回数。oracle の局面も、近道の探索も、F2 の判定も入る）
@@ -686,7 +687,8 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
   pv_search_ = true;
   if (f1 && nomate_first && upper >= kF1RootNomateMinBound) {
     // 根が F2 で手数によらず詰まない（千日手による不詰は経路に依るので使わない）なら、F1 + F2 でもどの手数でも詰まない
-    bool nomate = tt_.BuildQuery(n).FinalRange().first >= kDepthMaxMateLen;
+    // （FinalRangeWithoutRepetition: FinalRange は経路の千日手の不詰も混ぜる。2026-12-06、docs/tsume/graph.md §4.2）
+    bool nomate = tt_.BuildQuery(n).FinalRangeWithoutRepetition().first >= kDepthMaxMateLen;
     if (!nomate) {
       monitor_.SetMoveLimit(std::min(limit, start + kF1RootNomateNodes));
       const auto r = ProveWithin(n, kDepthMaxMateLen);
@@ -711,7 +713,8 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
     using rule_f1::Tri;
     const MateLen len{static_cast<std::uint32_t>(bound)};
     const auto query = tt_.BuildQuery(x);
-    const auto [disproven_len, proven_len] = query.FinalRange();
+    // 千日手の表（経路に依る不詰）は混ぜない（FinalRange は混ぜる。2026-12-06、docs/tsume/graph.md §4.2）
+    const auto [disproven_len, proven_len] = query.FinalRangeWithoutRepetition();
     if (proven_len <= len) {
       return Tri::kYes;
     }
@@ -755,7 +758,7 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
   // （千日手による不詰は経路に依るので使わない）。主線の C(n) で、間違った王手を全幅で退けずに済む
   const rule_f1::Oracle::Nomate nomate = [this](Node& x) {
     const auto query = tt_.BuildQuery(x);
-    if (query.FinalRange().first >= kDepthMaxMateLen) {
+    if (query.FinalRangeWithoutRepetition().first >= kDepthMaxMateLen) {
       return true;
     }
     const LocalMoveLimit local{kF1NomateNodes};
@@ -780,19 +783,63 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
     rule_f1::MainLine builder{oracle, kF1GraphCap};
     (void)builder.Solve(x, upper, len_known);
   };
+  // スレッド 0 の oracle の予算の上限（解のグラフの段で、もう一度 extra_nodes に置き直す）
+  std::uint64_t phase_limit = limit;
   const auto main = [&]() {
     rule_f1::Oracle oracle{
         0, shortcut,
         // 予算切れ: 局面数の上限か、置換表を読む仕事の上限（越えたまま）。oracle の表引き（BuildQuery）も歩数に入る
-        [this, limit]() { return Threads.nodes_searched() >= limit || monitor_.ProbeCapHit(); },
+        [this, &phase_limit]() { return Threads.nodes_searched() >= phase_limit || monitor_.ProbeCapHit(); },
         hint, f1, RuleF1Caps(option_.hash_mb), nomate, &shared};
     rule_f1::MainLine builder{oracle, kF1GraphCap};
     result = builder.Solve(n, upper, len_known);
     main_done.store(true, std::memory_order_relaxed);
+    if (graph == nullptr) {
+      return;
+    }
+    // TSUME fork（2026-12-06、docs/tsume/graph.md）: 解のグラフ。主線と同じ oracle（表の事実をそのまま使う）で、
+    // スレッド 0 だけが作る（ほかのスレッドは main_done で止まっている）。予算はもう一度 extra_nodes
+    if (!f1 || result.status != rule_f1::Tri::kYes || !result.minimal || !result.canonical || !n.IsOrNode()) {
+      graph->error = !n.IsOrNode()                         ? "defenceRoot"
+                     : result.status == rule_f1::Tri::kNo ? "noMate"
+                                                          : "noCanonicalLine";
+      return;
+    }
+    const auto graph_start = Threads.nodes_searched();
+    monitor_.StartProbePhase();
+    phase_limit = extra_nodes == 0 || graph_start > std::numeric_limits<std::uint64_t>::max() - extra_nodes
+                      ? std::numeric_limits<std::uint64_t>::max()
+                      : graph_start + extra_nodes;
+    monitor_.SetMoveLimit(phase_limit);
+    rule_f1::GraphBuilder graph_builder{oracle, kF1GraphCap};
+    rule_f1::BuiltGraph built;
+    if (!graph_builder.Build(n, result.len, built)) {
+      graph->error = rule_f1::GraphAbortName(graph_builder.Why());
+      graph->nodes = Threads.nodes_searched() - graph_start;
+      return;
+    }
+    graph->graph_nodes = built.nodes.size();
+    const auto line = rule_f1::DesignatedLine(built);
+    std::vector<std::string> pv;
+    for (const Move m : result.pv) {
+      pv.push_back(USI::move(m));
+    }
+    if (line.moves != pv) {
+      // 主線の組み立て（MainLine）とグラフの主線は同じ問いの同じ読み方: 違えば作り方の誤り。グラフは出さない
+      graph->error = "mainLineMismatch";
+      graph->nodes = Threads.nodes_searched() - graph_start;
+      return;
+    }
+    const bool coverage = rule_f1::CompleteDefenseCoverage(n, built);
+    graph->nodes = Threads.nodes_searched() - graph_start;
+    rule_f1::SolutionMeta meta;
+    meta.nodes = graph->nodes;
+    graph->json = rule_f1::SolutionJson(n, built, line, coverage, meta);
+    graph->built = true;
   };
   RunWithHelpers(helper, main);
   pv_search_ = false;
-  nodes_out = Threads.nodes_searched() - start;
+  nodes_out = Threads.nodes_searched() - start - (graph != nullptr ? graph->nodes : 0);
   return result;
 }
 

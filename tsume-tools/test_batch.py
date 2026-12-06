@@ -103,6 +103,13 @@ only them.
      question's budget (one budget over all threads), and at least 3/4 of the questions must be canonical on both.
      Regression (2026-12-06): a maxlen question whose F1 mate in 4 came back notWithin at 8 threads (a thread that
      unwound to an answered ancestor stored a partial answer), asked 8 times at threads=8. TEST_BATCH_ONLY=threads runs only this check.
+ 33. "graph": true (2026-12-06, docs/tsume/graph.md): on the six rows of tests/graph-golden.jsonl (TSUME's Rust 1.9.1
+     solve-stage solutions: F2 and nested F1 useless interpositions, several main-line paths with transpositions, pruned
+     off-line replies with a longer wrong mate, an 11-ply row, and the row whose build met a repetition-based disproof in
+     the F1 shortcut) the solution equals Rust's (graph, header, stats and features but KH's node counts and
+     nodesKind "kh"), threads=4 gives the same solution, and the request changes no other answer field. Refused (error):
+     rulef other than 1, multipv, a defence root, a non-boolean "graph". graphError "noMate" on a no-mate root; no
+     solution and a reason under 30,000 nodes; "graph": false writes no graph field. TEST_BATCH_ONLY=graph runs only it.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -571,6 +578,68 @@ def review_checks(binary, hash_mb):
     return fails
 
 
+def graph_check(binary, hash_mb):
+    """Check 33: "graph": true (docs/tsume/graph.md). The solution of six rows equals TSUME's Rust 1.9.1 solve stage
+    (tests/graph-golden.jsonl: graph, header, stats and features, except KH's own node counts and kind); with threads=4
+    the solution is the same; the request changes no other answer field; the refusals and graphError reasons."""
+    golden = [json.loads(l) for l in open(os.path.join(HERE, 'tests', 'graph-golden.jsonl'), encoding='utf-8')]
+    probs = []
+
+    def own(sol):
+        sol = json.loads(json.dumps(sol))
+        for k in ('nodes', 'nodesProof', 'nodesKind'):
+            sol['stats'].pop(k, None)
+        sol['features'].pop('totalSearchNodes', None)
+        return sol
+
+    common = 'rulef=1 pv=canonical post=MinLength nodes=20000000'
+    qs = [json.dumps({'id': g['id'], 'sfen': g['sfen'], 'graph': True}) for g in golden]
+    plain = [json.dumps({'id': g['id'], 'sfen': g['sfen']}) for g in golden]
+    r1 = run_batch(binary, qs + plain, hash_mb, common)
+    r4 = run_batch(binary, qs, hash_mb, common + ' threads=4')
+    for g, a, b, p in zip(golden, r1, r4, r1[len(golden):]):
+        sol = a.get('solution')
+        if sol is None:
+            probs.append((g['id'], 'noGraph', a.get('graphError')))
+            continue
+        if own(sol) != own(g['solution']):
+            probs.append((g['id'], 'differs from Rust'))
+        if sol['stats'].get('nodesKind') != 'kh' or 'nodesProof' in sol['stats']:
+            probs.append((g['id'], 'stats kind'))
+        if b.get('solution') is None or own(b['solution']) != own(sol):
+            probs.append((g['id'], 'threads=4 differs'))
+        rest = {k: v for k, v in a.items() if k not in ('graphNodes', 'graphSize', 'solution', 'ms', 'clearMs')}
+        base = {k: v for k, v in p.items() if k not in ('ms', 'clearMs')}
+        if rest != base:
+            probs.append((g['id'], 'other fields differ', sorted(k for k in set(rest) | set(base)
+                                                                  if rest.get(k) != base.get(k))))
+    sf = golden[0]['sfen']
+    errs = run_batch(binary, [
+        json.dumps({'id': 'f2', 'sfen': sf, 'graph': True, 'rulef': 2}),
+        json.dumps({'id': 'mpv', 'sfen': sf, 'graph': True, 'multipv': 2}),
+        json.dumps({'id': 'def', 'sfen': '6G1k/9/9/5+BN2/9/9/9/9/9 w 2rb3g4s3n4l18p 1', 'graph': True}),
+        json.dumps({'id': 'bad', 'sfen': sf, 'graph': 'yes'}),
+        json.dumps({'id': 'nomate', 'sfen': '8k/9/9/9/9/9/9/9/9 b G 1', 'graph': True}),
+        json.dumps({'id': 'tiny', 'sfen': golden[-1]['sfen'], 'graph': True, 'nodes': 30000}),
+        json.dumps({'id': 'off', 'sfen': sf, 'graph': False}),
+    ], hash_mb, 'rulef=1 pv=canonical post=MinLength nodes=20000000')
+    e = {r['id']: r for r in errs}
+    for i in ('f2', 'mpv', 'def', 'bad'):
+        if e[i]['verdict'] != 'error':
+            probs.append((i, 'not refused'))
+    if e['nomate'].get('graphError') != 'noMate' or 'solution' in e['nomate']:
+        probs.append(('nomate', e['nomate'].get('graphError')))
+    # 30,000 nodes: the main line or the graph runs out; either way no solution and a reason
+    if 'solution' in e['tiny'] or e['tiny'].get('graphError') not in ('budget', 'noCanonicalLine'):
+        probs.append(('tiny', e['tiny'].get('graphError')))
+    if any(k in e['off'] for k in ('graphNodes', 'graphError', 'solution')):
+        probs.append(('off', 'graph fields'))
+    ok = not probs
+    print(f'33. graph: {len(golden)} rows equal to Rust 1.9.1, threads=4, refusals, problems {probs[:4]}',
+          'ok' if ok else 'FAIL')
+    return int(not ok)
+
+
 def legal_replies(binary, sfen, moves, hash_mb):
     """The root's moves as KomoringHeights generates them ("listMoves": the MovePicker of the root, USI order; for a
     defence root under rulef=2 the futile drops are removed)."""
@@ -593,6 +662,10 @@ def main():
         sys.exit(1 if fails else 0)
     if os.environ.get('TEST_BATCH_ONLY') == 'review':
         fails = review_checks(binary, hash_mb)
+        print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
+        sys.exit(1 if fails else 0)
+    if os.environ.get('TEST_BATCH_ONLY') == 'graph':
+        fails = graph_check(binary, hash_mb)
         print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
         sys.exit(1 if fails else 0)
     if os.environ.get('TEST_BATCH_ONLY') == 'threads':
@@ -1059,6 +1132,7 @@ def main():
     fails += probe_cap_line_checks(binary)
     fails += review_checks(binary, hash_mb)
     fails += threads_line_check(binary, hash_mb)
+    fails += graph_check(binary, hash_mb)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)
 

@@ -43,6 +43,9 @@ std::uint64_t g_f1_nodes = 0;
 std::uint64_t g_f1_kh_nodes = 0;
 /// TSUME fork: 探索のあとの手順の組み立て（F1、主線）が、1 局面の手の数の上限を越えた（答えは探索のまま）
 bool g_recon_overflow = false;
+/// TSUME fork（2026-12-06）: 問いの "graph": true。rulef=1 の主線のあとに TSUME の解のグラフを作る（docs/tsume/graph.md）
+bool g_graph_mode = false;
+komori::rule_f1::GraphRequest g_graph_req;
 
 /// TSUME fork: まとめ流しの MultiPV で、根を OR node（1）/ AND node（0）と決めて探索する。-1 なら IsPosOrNode の判断
 int g_root_or_override = -1;
@@ -200,6 +203,7 @@ void Thread::search() {
     g_f1_nodes = 0;
     g_f1_kh_nodes = 0;
     g_recon_overflow = false;
+    g_graph_req = komori::rule_f1::GraphRequest{};
     // 探索そのものの手の数の上限越え（答えを "error" にする）。このあとの組み立ての上限越えは別に扱う
     const bool search_overflow = komori::g_move_overflow.load();
     // 探索で示した詰みの手数の上限（SearchResult::Len()）。手順の長さ（BestMoves）は、玉方が最長でない応手を選ぶと短く、
@@ -220,7 +224,8 @@ void Thread::search() {
         const auto before = Threads.nodes_searched();
         // F2 の探索が根を詰ませなかった（有界の不詰、予算切れ）: 先に手数によらない不詰を確かめる
         g_f1_result = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), upper, g_f1_budget, g_f1_nodes, true,
-                                             false, result != komori::NodeState::kProven);
+                                             false, result != komori::NodeState::kProven,
+                                             g_graph_mode ? &g_graph_req : nullptr);
         g_f1_kh_nodes = Threads.nodes_searched() - before;
         g_f1_tried = true;
         if (komori::g_move_overflow.load()) {
@@ -228,6 +233,12 @@ void Thread::search() {
           g_f1_result = komori::rule_f1::Result{};
           g_recon_overflow = true;
           komori::g_move_overflow.store(false);
+          if (g_graph_mode) {
+            const auto graph_nodes = g_graph_req.nodes;
+            g_graph_req = komori::rule_f1::GraphRequest{};
+            g_graph_req.error = "overflow";
+            g_graph_req.nodes = graph_nodes;
+          }
         }
       }
     }
@@ -521,6 +532,8 @@ struct BatchExtra {
   bool ufz_allow{false};
   /// 余詰探索の度合い（"post": "None"（既定） | "UpperBound" | "MinLength"。問いの欄だけ。まとめ流しの引数は無い）
   std::string post{"None"};
+  /// TSUME の解のグラフも答える（"graph": true。問いの欄だけ。rulef=1 で、攻方の手番の根、multipv なし）
+  bool graph{false};
   std::uint64_t multipv{0};
 };
 
@@ -571,6 +584,16 @@ std::optional<std::string> BatchParse(const std::string& line,
       return std::string{"bad post (\"None\", \"UpperBound\" or \"MinLength\")"};
     }
     extra.post = *v;
+  }
+  if (obj.count("graph")) {
+    const auto& raw = obj["graph"];
+    if (raw == "true") {
+      extra.graph = true;
+    } else if (raw == "false") {
+      extra.graph = false;
+    } else {
+      return std::string{"bad graph (true or false)"};
+    }
   }
   if (obj.count("keepTable")) {
     extra.keep_table = (obj["keepTable"] == "true" || obj["keepTable"] == "1");
@@ -1134,6 +1157,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       g_root_or_override = -1;
       g_canon_mode = false;
       g_f1_mode = false;
+      g_graph_mode = false;
       komori::g_rule_f_memo.store(false);
     }
   } batch_state_guard{saved_options};
@@ -1192,6 +1216,13 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     if (!error) {
       error = BatchSetPosition(pos, states, sfen, moves);
     }
+    if (!error && extra.graph && (rulef != 1 || extra.multipv > 0)) {
+      error = std::string{"graph needs rulef=1 and no multipv"};
+    }
+    if (!error && extra.graph && !IsPosOrNode(pos)) {
+      error = std::string{"graph needs an attack root (attacker to move)"};
+    }
+    g_graph_mode = false;
     if (id.empty()) {
       id = "null";
     }
@@ -1224,6 +1255,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       continue;
     }
     g_option.root_max_len = static_cast<std::int32_t>(extra.maxlen);
+    g_graph_mode = extra.graph;
     const bool root_or = IsPosOrNode(pos);
     const std::string root_sfen = pos.sfen();
     // listMoves: 根の手（KomoringHeights の MovePicker、RuleF2 なら無駄合を除いた応手）を USI の順で
@@ -1345,6 +1377,20 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     } else if (rulef == 1 && g_f1_tried) {
       // F1 が走って詰みと言えなかった（maxlen の問いなど）: F1 の局面数
       os << ",\"pvNodes\":" << g_f1_nodes;
+    }
+    if (g_graph_mode) {
+      // 解のグラフ（docs/tsume/graph.md）: 作れたら solution、作れなければその理由。graphNodes は組み立ての局面数
+      // （pvNodes にも nodes にも入らない）
+      os << ",\"graphNodes\":" << g_graph_req.nodes;
+      if (g_graph_req.built && verdict == "mate") {
+        os << ",\"graphSize\":" << g_graph_req.graph_nodes << ",\"solution\":" << g_graph_req.json;
+      } else {
+        const std::string why = !g_graph_req.error.empty() ? g_graph_req.error
+                                : verdict != "mate"          ? std::string{"noMate"}
+                                : !g_f1_tried                ? std::string{"noF1"}
+                                                             : std::string{"noCanonicalLine"};
+        os << ",\"graphError\":" << komori::tjson::Quote(why);
+      }
     }
     if (depth_cutoff) {
       os << ",\"depthCutoff\":true";

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "rule_f1.hpp"
+#include "solution_graph.hpp"
 #include "engine_option.hpp"
 #include "expansion_stack.hpp"
 #include "pv_list.hpp"
@@ -101,6 +102,8 @@ class KomoringHeights {
    * @param len_known upper が最短の手数と分かっている（手数を探さず、主線だけ作る）
    * @param nomate_first f1 のとき、先に根が F2 で手数によらず詰まないかを小さな予算で確かめる（F2 の探索が根を詰ませ
    * なかった有界の問い。詰まなければ status を kNo にして返す）
+   * @param graph null でなければ、主線が作れたあと、同じ oracle で TSUME の解のグラフ（solution_graph.hpp）を作る。予算は
+   * もう一度 extra_nodes。そのノード数は graph->nodes に入り、nodes_out には入らない
    */
   rule_f1::Result RuleF1Solve(const Position& n,
                               bool is_root_or_node,
@@ -109,7 +112,8 @@ class KomoringHeights {
                               std::uint64_t& nodes_out,
                               bool f1 = true,
                               bool len_known = false,
-                              bool nomate_first = false);
+                              bool nomate_first = false,
+                              rule_f1::GraphRequest* graph = nullptr);
 
   /**
    * @brief TSUME fork（2026-12-06）: threads=N で、スレッド 0 以外が探索を終えたあとに待つ場所
