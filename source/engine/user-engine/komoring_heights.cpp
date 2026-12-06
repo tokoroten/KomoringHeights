@@ -657,12 +657,20 @@ void KomoringHeights::RunWithHelpers(const std::function<void(Position&)>& job, 
   }
   helper_cv_.notify_all();
   main();
+  WaitHelpers();
+  std::lock_guard<std::mutex> lock(helper_mu_);
+  helper_job_ = nullptr;
+}
+
+void KomoringHeights::WaitHelpers() {
+  if (Threads.size() <= 1) {
+    return;
+  }
   // スレッド 0 の仕事が終わった: 手伝いの探索（近道の KomoringHeights の探索）を止め、全員が仕事を抜けるまで待つ
-  // （仕事が使う表はスレッド 0 のこの関数の呼び手が持っている）
+  // （仕事が使う表はスレッド 0 のこの関数の呼び手が持っている）。何度呼んでもよい
   monitor_.StopHelpers(true);
   std::unique_lock<std::mutex> lock(helper_mu_);
   helper_cv_.wait(lock, [&] { return helpers_done_ + 1 >= Threads.size(); });
-  helper_job_ = nullptr;
 }
 
 rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
@@ -805,6 +813,9 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
                                                           : "noCanonicalLine";
       return;
     }
+    // 手伝いのスレッドを止めて待つ（その残りの局面は主線の局面数に入る。グラフを頼まない問いと同じ数え方）
+    WaitHelpers();
+    const bool overflow_before = g_move_overflow.load();
     const auto graph_start = Threads.nodes_searched();
     monitor_.StartProbePhase();
     phase_limit = extra_nodes == 0 || graph_start > std::numeric_limits<std::uint64_t>::max() - extra_nodes
@@ -813,7 +824,15 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
     monitor_.SetMoveLimit(phase_limit);
     rule_f1::GraphBuilder graph_builder{oracle, kF1GraphCap};
     rule_f1::BuiltGraph built;
-    if (!graph_builder.Build(n, result.len, built)) {
+    const bool ok = graph_builder.Build(n, result.len, built);
+    if (!overflow_before && g_move_overflow.load()) {
+      // グラフの段だけで手の一覧が 110 手を越えた（切り詰めた一覧のグラフは使えない）: グラフだけ捨て、主線の答えは残す
+      g_move_overflow.store(false);
+      graph->error = "overflow";
+      graph->nodes = Threads.nodes_searched() - graph_start;
+      return;
+    }
+    if (!ok) {
       graph->error = rule_f1::GraphAbortName(graph_builder.Why());
       graph->nodes = Threads.nodes_searched() - graph_start;
       return;

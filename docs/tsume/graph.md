@@ -83,8 +83,14 @@ stores). The oracle's own table is cleared when full, which changes cost only.
 already uses). Both are the same reading of the same oracle answers; a difference is reported as
 `graphError: "mainLineMismatch"` and no graph is written. KH's main line is therefore an element of Π by construction.
 
-**Thread count.** The graph is built on thread 0 only, after the main line (the helpers of `threads=N` stop when
-thread 0's main line is done). It reads the oracle table the main line filled, so its answers are those of one thread.
+**Thread count.** The graph is built on thread 0 only, after the main line: thread 0 stops the helpers of `threads=N`
+and waits until every helper has left its job (`WaitHelpers`) before the graph phase starts, so a helper's tail is
+counted in `pvNodes` as in a question without `"graph"` and never in `graphNodes` or the graph budget. It reads the
+oracle table the main line filled, so its answers are those of one thread.
+
+**110-move overflow.** A truncated move list makes the graph unusable. An overflow met only in the graph phase gives
+`graphError: "overflow"` and leaves the main line's answer as it is (the main line's own overflow keeps its old
+handling: the F1 answer is dropped).
 
 ## 3. Batch protocol
 
@@ -99,9 +105,11 @@ the graph each get it). Answer fields, after `pvNodes`:
   `matePly, uniqueFirstMove, firstMove, yozumeAllowed (false), attackerBranchNodes, maxAttackerBranching, graph,
   stats {nodes, cacheHits, budgetExhausted (false), maxPly, exhaustiveWithinBound (true), nodesNonFutile,
   nodesKind: "kh"}, defenseCoverageVerified, features {...}`;
-- otherwise `graphError`: `budget` (the graph phase ran out of `nodes`), `nodeCap` (more than 200,000 graph nodes),
-  `inconsistent`, `noMate`, `mainLineMismatch`, `noCanonicalLine` (the F1 phase gave no minimal canonical line),
-  `noF1`, `overflow` (more than 110 moves at a node), `defenceRoot`.
+- otherwise `graphError`: `budget` (the graph phase ran out of `nodes`; also the oracle's depth margin, `kDepthMax`
+  - 16, which no budget overcomes and which a sound row of at most a few dozen plies never meets), `nodeCap` (more
+  than 200,000 graph nodes), `inconsistent`, `noMate` (no mate proven), `mainLineMismatch`, `noCanonicalLine` (the F1
+  phase gave no minimal canonical line), `noF1` (the search stopped unresolved before the F1 phase), `overflow` (more
+  than 110 moves at a node), `defenceRoot`.
 
 Differences from Rust's object, by design:
 
@@ -133,7 +141,33 @@ for graphs from Rust's full-width search (`solve-sfen`), whose node ids differ (
 
 ### 4.1 Results
 
-(filled in below)
+| Set | Pairs | exact | structure | defence walk | Π (mainpaths.py) | main-line-paths (Rust) | futile | features / header / stats | catalogue |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bench200 sound ≤ 11 plies (given Rust records, S-814e010) | 80 | 80 | 80 | 80 | 80 | 80 | 80 | 80 | positive 80 |
+| cycle set v10 + f1-testset-v2, ≤ 11-ply attack roots (fresh Rust 1.9.1) | 2,417 | 2,417 | 2,417 | 2,417 | 2,417 | 2,417 | 2,417 | 2,417 * | positive 2,406, 11 skipped (yozume) |
+
+"exact" is the pruned graph compared node for node, ids included; "catalogue" is `record.validate` + `class_of` with
+the KH solution in place of Rust's, counting only problems the KH solution adds. Every pair has
+`defenseCoverageVerified: true`. Π sizes: multiple 1,676, single 741; futile flag 1,978 / 0 439; `has_final_alt` 1 on
+1,023.
+
+\* The 11 rows Rust's rule B rejects (yozume, kept by `TSUME_RULE_B_DEEP_CAP_FOR_TESTS` only for the graph) differ only
+in the documented fields: `stats.nodesNonFutile` (Rust omits it on a rule-B rejection) and on 3 of them `firstMove`
+(several correct root moves not merged as twins: Rust takes the first in its order, KH the smallest key). A sound row
+cannot have either.
+
+Rows without a pair (2,452 asked): KH `graphError: budget` 2 (the graph phase needs more than 20 M nodes; Rust built
+one of them), KH not mate within the question 7, Rust no graph 27 (rule C / G defects: koma-amari 15, inert piece 8,
+both 3; one Rust budget-out), one mirrored yozume row whose tied main lines differ by orientation (`mainLine` not
+equal; Π holds both).
+
+Cost of the graph phase on the broad set (KH nodes, median by length): 3 plies 97, 5 plies 392, 7 plies 2,244, 9
+plies 11,774, 11 plies 55,563 (the main line's `pvNodes` median is about 12 K-41 K). Stored graph size, median: 6 /
+12 / 23 / 35 / 57 nodes; max 3,698.
+
+**Rejected arm (measured, 2026-12-06).** Asking `KnownNomate` before the wrong-check refutation search (to answer "no
+mate" from the table first) gave identical solutions on 1,049 rows of 9-11 plies but graph nodes 208.05 M -> 301.03 M
+(+45 %) and time 293.9 s -> 360.2 s. Not adopted; the code is gone.
 
 ### 4.2 A path-dependent disproof in the F1 shortcut (found by the graph, fixed here)
 
@@ -149,9 +183,51 @@ same read without the repetition table) for the shortcut, the Nomate hook and th
 `RuleF1Solve` (the move-ordering hint keeps `FinalRange()`: order only). The row is in `tests/graph-golden.jsonl`
 (check 33).
 
+### 4.3 Codex review (gpt-5.6-sol, medium, one round, 2026-12-06)
+
+| # | Finding | Done |
+| --- | --- | --- |
+| 1 (high) | an overflow met only in the graph phase dropped the F1 answer (the caller cannot tell the phases apart) | fixed: the graph phase checks the flag itself, gives `overflow`, clears it |
+| 2 (medium) | helpers still running when the graph starts: their tail counted in `graphNodes` / the graph budget | fixed: `WaitHelpers()` before the graph phase |
+| 3 (medium) | an `unknown` search before F1 was reported `noMate` | fixed: `noMate` only for a proven no mate, else `noF1` |
+| 4 (low) | `JsNumber` used C++ `to_chars` shortest form ("1e-04"), not serde_json's (ryu) thresholds | fixed: plain decimal for 1e-5 <= |v| < 1e16, else `d.dde-N` (graph counts are integers or means near 1, so no golden changed) |
+| 5 (low) | the oracle's depth margin is reported as `budget` | documented (section 3) |
+
+Missing tests it listed that are not added: graph-only overflow (no position known; constructing one is a search of its
+own), threads=4 graph-on against graph-off `pvNodes` (the helper tail makes `pvNodes` vary between runs at threads=4,
+so equality cannot be asserted), unit tests of `FinalRangeWithoutRepetition` and `JsNumber` (the fork has no C++ unit
+test harness; the repetition row in `graph-golden.jsonl` covers the former end to end).
+
+Seen while checking: check 32 failed once in a full run (`2-eff2`, `rulef=2` `pv=canonical` at threads=4:
+`unknown` with the budget unspent). The same question asked 40 times at threads=4 gives `unknown` 4 times on the
+`tsume/mt-line` build and 2 times on this branch; one thread always gives mate 5. It is a `tsume/mt-line` issue
+(rule F2, untouched here), left to that branch.
+
 ## 5. Overhead (unofficial)
 
-(filled in below)
+Rough, one run each, not a benchmark (owner PC 5950X with other jobs running, one thread, hash 256 MB, one process
+per row and arm, `tsume-batch` peak working set). `plain` is the same question without `"graph"`.
+
+20 dakai-extend children (4 per length, 7-15 plies, 20 M nodes):
+
+| Plies | plain ms (mean) | graph ms (mean) | graph nodes (median) | stored JSON (max) | peak memory added (max) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 7 | 6 | 6 | 131 | 4 KB | 0 MB |
+| 9 | 19 | 22 | 2,487 | 6 KB | 7 MB |
+| 11 | 142 | 200 | 54,325 | 13 KB | 11 MB |
+| 13 | 14 | 123 | 48,859 | 28 KB | 29 MB |
+| 15 | 61 | 434 | 395,979 | 65 KB | 46 MB |
+
+All 20 built a graph whose main line is KH's (no `graphError`). Mean stored JSON 14 KB. Weighted by the 12,470 dakai
+rows (7: 327, 9: 3,627, 11: 3,951, 13: 2,996, 15: 1,569) that is about 0.5 h of one thread for the questions with the
+graph (0.3 h more than without), plus process and table setup, and about 180 MB of solution text before the
+catalogue's zstd. The tail is in the 15-ply rows (the longest of the 20: 835 ms, 1.0 M graph nodes).
+
+Six stage-3 sound rows (5, 5, 9, 9, 13, 13 plies, 100 M nodes): five built a graph (graph nodes 150-26,184, at most
+45 ms over plain); one 13-ply row gave `noCanonicalLine` after 236 s (the F1 main line itself did not
+finish within the budget; the graph phase never started). So for the 188 stage-3 rows the graph adds little; the
+cost is the main line, which those rows already pay. Rows whose line does not finish need a larger budget (the
+budget ladder) before a graph is possible.
 
 ## 6. Stage 2 (not done)
 
@@ -160,3 +236,6 @@ same read without the repetition table) for the shortcut, the Nomate hook and th
 - `capturedPromoAltNodes` and `distantDrops` from the driver's rule-B judgement (or a KH port of
   `is_merged_promotion_twin` / `distant_drop_merge`); `n_captured_promo_alt` reads the former.
 - HF columns that read `features` (all graph counts are already Rust's).
+- TSUME's KH driver (`tools/rejudge-kh`): ask `"graph": true` on sound rows (the question on the record's canonical
+  sfen, rulef=1, post=MinLength, pv=canonical), write `solution` into the record, and route `graphError` rows to the
+  budget ladder or leave them without a graph (they stay non-positive).

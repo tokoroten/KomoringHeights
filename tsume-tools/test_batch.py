@@ -630,7 +630,7 @@ def graph_check(binary, hash_mb):
     if e['nomate'].get('graphError') != 'noMate' or 'solution' in e['nomate']:
         probs.append(('nomate', e['nomate'].get('graphError')))
     # 30,000 nodes: the main line or the graph runs out; either way no solution and a reason
-    if 'solution' in e['tiny'] or e['tiny'].get('graphError') not in ('budget', 'noCanonicalLine'):
+    if 'solution' in e['tiny'] or e['tiny'].get('graphError') not in ('budget', 'noCanonicalLine', 'noF1'):
         probs.append(('tiny', e['tiny'].get('graphError')))
     if any(k in e['off'] for k in ('graphNodes', 'graphError', 'solution')):
         probs.append(('off', 'graph fields'))

@@ -130,6 +130,8 @@ class KomoringHeights {
  private:
   /// TSUME fork: HelperLoop のスレッドに job を配り、スレッド 0 が main() を終えたら止めて、全員が抜けるまで待つ
   void RunWithHelpers(const std::function<void(Position&)>& job, const std::function<void()>& main);
+  /// 手伝いのスレッドを止め、全員が仕事を抜けるまで待つ（RunWithHelpers の main の中からも呼べる。何度でもよい）
+  void WaitHelpers();
 
   /**
    * @brief 詰み手順を探す

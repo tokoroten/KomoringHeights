@@ -1,4 +1,4 @@
-#include <algorithm>
+﻿#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <iostream>
@@ -1385,9 +1385,11 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       if (g_graph_req.built && verdict == "mate") {
         os << ",\"graphSize\":" << g_graph_req.graph_nodes << ",\"solution\":" << g_graph_req.json;
       } else {
+        // noMate は不詰と言えたときだけ（F1 の前に探索が未決で止まった問いは noF1）
         const std::string why = !g_graph_req.error.empty() ? g_graph_req.error
-                                : verdict != "mate"          ? std::string{"noMate"}
+                                : verdict == "nomate"        ? std::string{"noMate"}
                                 : !g_f1_tried                ? std::string{"noF1"}
+                                : verdict != "mate"          ? std::string{"noMate"}
                                                              : std::string{"noCanonicalLine"};
         os << ",\"graphError\":" << komori::tjson::Quote(why);
       }

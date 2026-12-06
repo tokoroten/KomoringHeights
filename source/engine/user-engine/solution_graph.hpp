@@ -818,15 +818,29 @@ inline std::uint64_t NonFutileNodeCount(const BuiltGraph& g, int mate_ply) {
   return queue.size();
 }
 
-/// JavaScript's spelling of a double (Rust `js_number`: an integer value without a fraction, else the shortest
-/// round-trip digits)
+/// Rust `js_number`'s spelling of a double: an integer value without a fraction, else serde_json's (ryu) shortest
+/// round-trip digits, plain decimal for 1e-5 <= |v| < 1e16 and otherwise `d.ddde-7` (no '+', no zero padding).
+/// C++ `to_chars` without a format would pick whichever form is shorter ("1e-04" for 0.0001)
 inline std::string JsNumber(double v) {
   if (v == std::floor(v) && std::fabs(v) < 9007199254740992.0) {
     return std::to_string(static_cast<long long>(v));
   }
   char buf[64];
-  const auto r = std::to_chars(buf, buf + sizeof(buf), v);
-  return std::string(buf, r.ptr);
+  const double a = std::fabs(v);
+  if (a >= 1e-5 && a < 1e16) {
+    const auto r = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::fixed);
+    return std::string(buf, r.ptr);
+  }
+  const auto r = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::scientific);
+  std::string s(buf, r.ptr);
+  const auto e = s.find('e');
+  std::string exp = s.substr(e + 1);
+  const bool neg = !exp.empty() && exp[0] == '-';
+  if (!exp.empty() && (exp[0] == '-' || exp[0] == '+')) {
+    exp.erase(0, 1);
+  }
+  exp.erase(0, std::min(exp.find_first_not_of('0'), exp.size() - 1));
+  return s.substr(0, e) + (neg ? "e-" : "e") + exp;
 }
 
 /// A question's request for the solution graph (`"graph": true`) and its answer
