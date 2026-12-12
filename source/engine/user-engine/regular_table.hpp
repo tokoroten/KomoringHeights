@@ -241,7 +241,8 @@ class RegularTable {
    */
   double CalculateHashRate() const noexcept {
     std::size_t used_count = 0;
-    std::size_t idx = 1;
+    std::size_t idx = entries_.size() > 1 ? 1 : 0;
+    const auto stride = 334 % entries_.size();
     for (std::size_t i = 0; i < detail::kHashfullCalcEntries; ++i) {
       {
         if (!entries_[idx].IsNull()) {
@@ -250,7 +251,7 @@ class RegularTable {
       }
 
       // 連続領域をカウントすると偏りが出やすくなってしまうので、大きめの値を足す。
-      idx += 334;
+      idx += stride;
       if (idx >= entries_.size()) {
         idx -= entries_.size();
       }
@@ -275,6 +276,7 @@ class RegularTable {
     std::vector<SearchAmount> amounts;
     amounts.reserve(detail::kGcSamplingEntries);
 
+    auto stride = 334 % entries_.size();
     while (counted_num < detail::kGcSamplingEntries) {
       {
         const std::shared_lock lock(entries_[idx]);
@@ -284,9 +286,16 @@ class RegularTable {
         }
       }
 
-      idx += 334;
+      idx += stride;
       if (idx >= entries_.size()) {
         idx -= entries_.size();
+      }
+      // Hashfull starts at 1, GC at 0. With an even table the two
+      // sample sets can be disjoint. Preserve the normal sample sequence
+      // unless a whole cycle produced nothing, then scan all slots.
+      if (idx == 0 && counted_num == 0) {
+        if (stride == 1 || entries_.size() == 1) return;
+        stride = 1;
       }
     }
 

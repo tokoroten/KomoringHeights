@@ -54,7 +54,9 @@ class UsedIndexLog {
   }
   /// 添字 `idx` の要素を使い始めたことを覚える
   void Add(std::size_t idx) {
-    if (overflow_) {
+    // In multi-thread searches GC can write overflow_ during compaction.
+    // enabled_ is fixed before the workers start. Never read past it then.
+    if (!enabled_ || overflow_) {
       return;
     }
     if (indices_.size() >= limit_ || indices_.size() >= indices_.capacity() ||

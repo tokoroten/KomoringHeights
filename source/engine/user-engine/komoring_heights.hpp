@@ -236,6 +236,8 @@ class KomoringHeights {
   bool min_length_certified_{false};  ///< TSUME fork: MinLengthCertified() の値
   int proven_len_{-1};                ///< TSUME fork: ProvenLen() の値
   std::uint64_t tt_rule_tag_{0};      ///< 置換表の中身を作った規則の印（規約 F2、打ち歩詰め）。変わったら表を消す
+  Hand tt_material_{HAND_ZERO};
+  Color tt_attacker_{BLACK};
   EngineOption option_;               ///< エンジンオプション
   bool pv_search_{false};             ///< 現在PV探索中かどうか
 

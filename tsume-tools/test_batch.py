@@ -110,6 +110,8 @@ only them.
      nodesKind "kh"), threads=4 gives the same solution, and the request changes no other answer field. Refused (error):
      rulef other than 1, multipv, a defence root, a non-boolean "graph". graphError "noMate" on a no-mate root; no
      solution and a reason under 30,000 nodes; "graph": false writes no graph field. TEST_BATCH_ONLY=graph runs only it.
+ 34. keepTable across material changes, malformed SFEN / USI and defence root recovery.
+     TEST_BATCH_ONLY=boundary runs only this check.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -653,9 +655,87 @@ def out1_sorted(out, qs):
     return [by[q['id']] for q in qs]
 
 
+def depth4_check(binary, hash_mb):
+    """Test-only build: replace both n.GetDepth() >= kDepthMax guards in
+    komoring_heights.cpp with n.GetDepth() >= 4. Keep the real array sizes,
+    F1 margin and MateLen sentinel. Never use this build for adjudication."""
+    cases = {c['id']: c for c in map(json.loads, open(os.path.join(HERE, 'tests', 'cases.jsonl'),
+                                                     encoding='utf-8'))}
+    questions = []
+    for name in ('pump-mate', 'figA1b', 'ufz-dakai', 'a0043'):
+        for rule in (0, 1):
+            for keep in (False, True):
+                questions.append(json.dumps(dict(sfen=cases[name]['sfen'], rulef=rule, keepTable=keep,
+                                                 graph=rule == 1, post='MinLength', pv='canonical')))
+    rows = run_batch(binary, questions, hash_mb, 'nodes=50000', timeout=30)
+    problems = []
+    if not any(r.get('depthCutoff') and r['verdict'] == 'unknown' for r in rows):
+        problems.append('no cutoff disproof exercised')
+    for i in range(0, len(rows), 2):
+        a, b = rows[i:i + 2]
+        if not a.get('depthCutoff'):
+            continue
+        for r in (a, b):
+            if (r['verdict'] not in ('mate', 'unknown') or r.get('mateLenMinimal')
+                    or r.get('pvCanonical') or 'solution' in r):
+                problems.append(('cutoff certification', i))
+        if any(a.get(k) != b.get(k) for k in ('verdict', 'nodes', 'pv', 'depthCutoff')):
+            problems.append(('cutoff table reused', i))
+    print('depth4', problems or 'ok')
+    return int(bool(problems))
+
+
+def boundary_check(binary, hash_mb):
+    """Check 34: cross-question TT isolation, exact SFEN/USI parsing and recovery."""
+    board = 'k8/2G6/9/9/9/9/9/9/9'
+    root = board + ' b R 1'
+    problems = []
+
+    def ask(qs, threads=1):
+        return run_batch(binary, [json.dumps(dict(q, id=i)) for i, q in enumerate(qs)],
+                         hash_mb, f'nodes=10000 threads={threads}', timeout=30)
+
+    # R*9c has no reply without the pawn. With it, P*9b delays mate.
+    for threads in (1, 4):
+        for rule in (0, 2):
+            qs = [dict(sfen=f'{board} b {h} 1', keepTable=keep, maxlen=1, rulef=rule)
+                  for h, keep in [('R', False), ('Rp', True), ('Rp', False), ('R', True)]]
+            rows = ask(qs, threads)
+            # The king can take the rook after it captures the pawn on 9b.
+            if [r['verdict'] for r in rows] != ['mate', 'notWithin', 'notWithin', 'mate']:
+                problems.append(('material', threads, rule, [r['verdict'] for r in rows]))
+
+    bad = [dict(sfen=f'{board} b {h} 1') for h in ('3R', '0R', 'R2', 'R2r', '9999999999999999999P')]
+    bad += [dict(sfen='kk7/9/9/9/9/9/9/9/9 b - 1'),
+            dict(sfen='k8/2+R6/9/9/9/9/9/9/9 b Rr 1'),
+            dict(sfen=root + ' junk'), dict(sfen=board + ' b R 2147483647'),
+            dict(sfen=root, moves=['R*9c???']), dict(sfen=root, moves=['R*9c+'])]
+    rows = ask(bad + [dict(sfen='  ' + board + '  b  R  1', maxlen=1)])
+    problems += [('accepted', r['id']) for r in rows[:-1] if r['verdict'] != 'error']
+    if rows[-1].get('rootSfen') != root or rows[-1]['verdict'] != 'mate':
+        problems.append('whitespace')
+
+    rows = ask([dict(sfen='k8/9/9/9/9/9/9/9/9 w - 1'),
+                dict(sfen=root, moves=['R*9d'], rulef=1, listMoves=True),
+                dict(sfen=root, maxlen=1)])
+    if [r['verdict'] for r in rows] != ['error', 'mate', 'mate']:
+        problems.append('defence root recovery')
+    # Exercise the score save/restore branch on worker and main threads.
+    for threads in (1, 4):
+        rows = ask([dict(sfen=root, post='MinLength', pv='canonical') for _ in range(12)], threads)
+        if any(r.get('mateLen') != 1 or not r.get('pvCanonical') for r in rows):
+            problems.append(('shortening', threads))
+    print('34. batch boundaries', problems or 'ok')
+    return int(bool(problems))
+
+
 def main():
     binary = sys.argv[1]
     hash_mb = int(sys.argv[2]) if len(sys.argv) > 2 else 1024
+    if os.environ.get('TEST_BATCH_ONLY') == 'depth4':
+        sys.exit(depth4_check(binary, hash_mb))
+    if os.environ.get('TEST_BATCH_ONLY') == 'boundary':
+        sys.exit(boundary_check(binary, hash_mb))
     if os.environ.get('TEST_BATCH_ONLY') == 'probecap':
         fails = probe_cap_check(binary) + probe_cap_line_checks(binary)
         print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
@@ -936,6 +1016,15 @@ def main():
     print(f'13. multipv: {len(mq)} questions, entries equal to plain questions {same}/{len(keys)}, problems {probs[:4]}',
           'ok' if ok else 'FAIL')
     fails += not ok
+    if os.environ.get('TEST_BATCH_ONLY') == 'core':
+        # Checks 1-13 and 25-28, skipping the large node-budget sweeps.
+        fails += issue15_check(binary, hash_mb)
+        fails += f1_nomate_check(binary, hash_mb)
+        fails += keep_table_check(binary, hash_mb)
+        fails += keep_same_rule_check(binary, hash_mb)
+        print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
+        sys.exit(1 if fails else 0)
+
     # 14. pv=canonical
     canon_qs = [{'id': 'f1', 'sfen': 'pBk6/5G3/S3L4/1+p7/2G6/2L6/9/9/9 b P2rb2g3s4n2l15p 1', 'nodes': 5000000},
                 {'id': 'ufz', 'sfen': ufz_sfen, 'nodes': 1000000},
@@ -1133,6 +1222,7 @@ def main():
     fails += review_checks(binary, hash_mb)
     fails += threads_line_check(binary, hash_mb)
     fails += graph_check(binary, hash_mb)
+    fails += boundary_check(binary, hash_mb)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)
 

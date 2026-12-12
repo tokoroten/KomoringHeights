@@ -29,11 +29,13 @@ thread_local inline std::uint32_t tt_noise_timing = std::numeric_limits<std::uin
  * @param thread_id スレッド番号
  */
 inline void InitializeTTNoise(std::uint32_t thread_id) {
+  detail::tt_noise_interval = detail::tt_noise_timing = std::numeric_limits<std::uint32_t>::max();
   // main thread にはノイズを載せない
   if (thread_id != 0) {
     // 各スレッドに少しずつノイズを乗せる。
     static constexpr std::uint32_t kNoise[8] = {7, 6, 5, 4, 3, 2, 8, 9};
-    detail::tt_noise_interval += kNoise[(thread_id - 1) % 8];
+    // The countdown fires on zero. Preserve the period of a fresh worker.
+    detail::tt_noise_interval = kNoise[(thread_id - 1) % 8] - 1;
     detail::tt_noise_timing = thread_id;
   }
 }

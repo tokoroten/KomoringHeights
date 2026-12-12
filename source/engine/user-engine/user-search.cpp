@@ -1,10 +1,12 @@
 ﻿#include <algorithm>
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <sstream>
+#include <string_view>
 
 #include "../../usi.h"
 #include "komoring_heights.hpp"
@@ -140,11 +142,19 @@ void MainThread::search() {
   const bool is_mate_search = Search::Limits.mate != 0;
   const bool is_root_or_node = IsPosOrNode(rootPos);
 
+  komori::g_depth_cutoff.store(false);
+  komori::g_move_overflow.store(false);
   g_searcher.NewSearch(rootPos, is_root_or_node);
   Threads.start_searching();
   Thread::search();
   Threads.stop = true;
   Threads.wait_for_search_finished();
+  // A truncated expansion can have stored ordinary-looking final entries.
+  // Discard them before another child, keepTable question or USI search.
+  if (komori::g_depth_cutoff.load() || komori::g_move_overflow.load() || g_recon_overflow) {
+    g_searcher.Clear();
+    if (!g_batch_mode) g_search_result = komori::NodeState::kUnknown;
+  }
 
   Move best_move = MOVE_NONE;
   if (g_search_result == komori::NodeState::kProven) {
@@ -179,6 +189,7 @@ void MainThread::search() {
 // 探索本体。並列化している場合、ここがslaveのエントリーポイント。
 void Thread::search() {
   komori::InitializeThread(id(), Threads.size());
+  komori::tl_limit_tick = 0;
   // rulef=1: F2 の判定の覚えは問いごとに消す（打ち歩詰めの扱いが問いごとに変わりうる）
   komori::rule_f::ClearFutileMemo();
   const auto result = g_searcher.Search(rootPos, IsPosOrNode(rootPos));
@@ -211,12 +222,12 @@ void Thread::search() {
     const int proven_len = g_searcher.ProvenLen() >= 0 ? g_searcher.ProvenLen()
                                                        : static_cast<int>(g_searcher.BestMoves().size());
     // 規約 F（F1 + F2）: F2 の詰みの手数（または maxlen）以内で、F の手数と主線を決める
-    if (g_f1_mode && !search_overflow) {
+    if (g_f1_mode && !search_overflow && !komori::g_depth_cutoff.load()) {
       int upper = -1;
       if (result == komori::NodeState::kProven) {
         // F2 で L 手以内に詰むなら、F1 + F2 でも L 手以内に詰む
         upper = proven_len;
-      } else if (g_option.root_max_len >= 0 && !komori::g_depth_cutoff.load()) {
+      } else if (g_option.root_max_len >= 0) {
         // F2 では maxlen 手以内に詰まなくても（予算切れでも）、F1 が無駄合を除くと maxlen 手以内に詰むことがある
         upper = g_option.root_max_len;
       }
@@ -228,15 +239,15 @@ void Thread::search() {
                                              g_graph_mode ? &g_graph_req : nullptr);
         g_f1_kh_nodes = Threads.nodes_searched() - before;
         g_f1_tried = true;
-        if (komori::g_move_overflow.load()) {
+        if (komori::g_move_overflow.load() || komori::g_depth_cutoff.load()) {
           // oracle の手の一覧が切り詰められた: F1 の答えは使えない（探索の答えと F2 の手順のまま）
           g_f1_result = komori::rule_f1::Result{};
-          g_recon_overflow = true;
+          g_recon_overflow = komori::g_move_overflow.load();
           komori::g_move_overflow.store(false);
           if (g_graph_mode) {
             const auto graph_nodes = g_graph_req.nodes;
             g_graph_req = komori::rule_f1::GraphRequest{};
-            g_graph_req.error = "overflow";
+            g_graph_req.error = g_recon_overflow ? "overflow" : "noCanonicalLine";
             g_graph_req.nodes = graph_nodes;
           }
         }
@@ -253,10 +264,10 @@ void Thread::search() {
         auto r = g_searcher.RuleF1Solve(rootPos, IsPosOrNode(rootPos), len, g_canon_budget, used, false, true);
         g_canon_tried = true;
         g_canon_ok = r.status == komori::rule_f1::Tri::kYes && r.canonical && r.len == len;
-        if (komori::g_move_overflow.load()) {
+        if (komori::g_move_overflow.load() || komori::g_depth_cutoff.load()) {
           // 主線の組み立てだけが読んだ局面で手の数の上限を越えた: 詰みの答えはそのまま、手順は KomoringHeights のもの
           g_canon_ok = false;
-          g_recon_overflow = true;
+          g_recon_overflow = komori::g_move_overflow.load();
           komori::g_move_overflow.store(false);
         }
         g_canon_pv = g_canon_ok ? std::move(r.pv) : std::vector<Move>{};
@@ -420,14 +431,26 @@ std::string BatchStateName(komori::NodeState s) {
 
 /// sfen と手から局面を作る。失敗したら理由を返す。
 /// 盤（9 段 × 9 筋）、手番（b / w）、持ち駒の文字を確かめる。Position::set() は誤りを報告しないので先に見る。
-std::optional<std::string> ValidateSfen(const std::string& sfen) {
+std::optional<std::string> ValidateSfen(std::string& sfen, std::size_t move_count) {
   std::istringstream fields(sfen);
   std::string board, side, hand;
-  fields >> board >> side >> hand;
+  if (!(fields >> board >> side >> hand)) return "bad sfen";
+  std::string ply, extra;
+  if (fields >> ply) {
+    const auto number = komori::tjson::DecodeUint(ply);
+    if (!number || *number > INT32_MAX || *number + move_count + komori::kDepthMax + 32 > INT32_MAX ||
+        fields >> extra) {
+      return "bad sfen ply";
+    }
+  }
+  // Promoted pieces and both hands draw from the same stock.
+  constexpr std::string_view pieces = "PLNSBRGKplnsbrgk";
+  std::array<int, 7> remaining{18, 4, 4, 4, 2, 2, 4};
+  bool black_king = false;
+  bool white_king = false;
   int ranks = 1;
   int files = 0;
   bool promoted = false;
-  int kings = 0;
   for (const char c : board) {
     if (c == '/') {
       if (files != 9 || promoted) {
@@ -445,11 +468,17 @@ std::optional<std::string> ValidateSfen(const std::string& sfen) {
         return std::string{"bad sfen board"};
       }
       promoted = true;
-    } else if (std::string{"PLNSBRGKplnsbrgk"}.find(c) != std::string::npos) {
+    } else if (pieces.find(c) != std::string::npos) {
       if (promoted && std::string{"GKgk"}.find(c) != std::string::npos) {
         return std::string{"bad sfen board"};
       }
-      kings += (c == 'K' || c == 'k') ? 1 : 0;
+      if (c == 'K' || c == 'k') {
+        auto& seen = c == 'K' ? black_king : white_king;
+        if (seen) return "duplicate king";
+        seen = true;
+      } else if (--remaining[pieces.find(c) % 8] < 0) {
+        return "excess material";
+      }
       promoted = false;
       ++files;
     } else {
@@ -462,59 +491,61 @@ std::optional<std::string> ValidateSfen(const std::string& sfen) {
   if (ranks != 9 || files != 9 || promoted) {
     return std::string{"bad sfen board"};
   }
-  if (kings == 0) {
+  if (!black_king && !white_king) {
     return std::string{"bad sfen: no king"};
   }
   if (side != "b" && side != "w") {
     return std::string{"bad sfen side"};
   }
   if (hand != "-") {
+    int count = 0;
     for (const char c : hand) {
-      if (!(c >= '0' && c <= '9') && std::string{"PLNSBRGplnsbrg"}.find(c) == std::string::npos) {
-        return std::string{"bad sfen hand"};
+      if (c >= '0' && c <= '9') {
+        count = 10 * count + (c - '0');
+        if (count == 0 || count > 18) return "bad sfen hand";
+      } else {
+        const auto i = pieces.find(c);
+        if (i == pieces.npos || i % 8 == 7) return "bad sfen hand";
+        if ((remaining[i % 8] -= std::max(1, count)) < 0) return "excess material";
+        count = 0;
       }
     }
+    if (count != 0) return "bad sfen hand";
   }
+  // Position::set reads single separators with noskipws.
+  sfen = board + " " + side + " " + hand;
+  if (!ply.empty()) sfen += " " + ply;
   return std::nullopt;
 }
 
 std::optional<std::string> BatchSetPosition(Position& pos,
                                             StateListPtr& states,
-                                            const std::string& sfen,
+                                            std::string sfen,
                                             const std::vector<std::string>& moves) {
-  std::istringstream fields(sfen);
-  std::string f;
-  int nf = 0;
-  while (fields >> f) {
-    ++nf;
-  }
-  if (nf < 3) {
-    return std::string{"bad sfen"};
-  }
-  if (auto e = ValidateSfen(sfen)) {
+  if (auto e = ValidateSfen(sfen, moves.size())) {
     return e;
   }
   states = StateListPtr(new StateList(1));
   pos.set(sfen, &states->back(), Threads.main());
   for (const auto& token : moves) {
-    const Move m = USI::to_move(pos, token);
-    if (m == MOVE_NONE || m == MOVE_NULL || m == MOVE_RESIGN || m == MOVE_WIN) {
-      return "illegal move " + token;
-    }
-    // USI::to_move は打つ手の行き所（歩・香の 1 段目、桂の 1・2 段目）を確かめないので、合法手の一覧で確かめる
-    // （打ち歩詰めの扱いは問いの ufz に従う）
-    bool legal = false;
+    // USI::to_move also accepts trailing garbage. Match the complete
+    // canonical token against legal moves under the question's ufz rule.
+    const auto parsed = USI::to_move16(token);
+    Move m = MOVE_NONE;
     for (const auto& lm : MoveList<LEGAL_ALL>(pos)) {
-      if (lm.move == m) {
-        legal = true;
+      if (Move16(lm.move) == parsed && USI::move(lm.move) == token) {
+        m = lm.move;
         break;
       }
     }
-    if (!legal) {
-      return "illegal move " + token;
-    }
+    if (m == MOVE_NONE) return "illegal move " + token;
     states->emplace_back();
     pos.do_move(m, states->back());
+  }
+  // EVASIONS_ALL requires a check. A lone king to move is always
+  // interpreted as a defence root, even on malformed input.
+  if (pos.king_square(~pos.side_to_move()) == SQ_NB && !pos.in_check()) {
+    return "defence root is not in check";
   }
   Threads.main()->game_root_sfen = sfen;
   Threads.main()->moves_from_game_root.clear();
@@ -677,31 +708,16 @@ struct MpvChild {
   std::uint64_t total_nodes{0};
 };
 
-/// TSUME fork: 前の探索が深さの打ち切り（kDepthMax）に当たったか。打ち切りは千日手として返り、根では普通の反証になって
-/// 通常の表に残るので（その問いの答えは depthCutoff で unknown にする）、次の探索は keepTable でも表を消す
-/// （Codex のレビュー 2026-12-02 の指摘 1。打ち切りが無ければ答えもノード数も変わらない）
-bool g_table_after_cutoff = false;
-
-/// keepTable でも、前の探索が深さの打ち切りに当たっていれば表を消す
-void ClearTableUnlessKept(bool keep_table) {
-  if (!keep_table || g_table_after_cutoff) {
-    g_searcher.Clear();
-    g_table_after_cutoff = false;
-  }
-}
-
 /// 局面 pos（子の局面、AND の根）を、表を消して（keep_table なら前の表のまま）nodes の予算で探索する
 MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes, bool keep_table) {
   MpvChild out;
   g_option.nodes_limit = nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes;
   g_searcher.SetOption(g_option);
-  ClearTableUnlessKept(keep_table);
+  if (!keep_table) g_searcher.Clear();
   komori::tt::g_gc_count_regular.store(0);
   komori::tt::g_tt_full_evictions.store(0);
   komori::tt::g_gc_count_repetition.store(0);
   g_search_result = komori::NodeState::kUnknown;
-  komori::g_move_overflow.store(false);
-  komori::g_depth_cutoff.store(false);
   g_root_or_override = 0;
   Search::LimitsType limits;
   limits.mate = INT32_MAX;
@@ -717,7 +733,6 @@ MpvChild SearchMpvChild(Position& pos, StateListPtr& states, std::uint64_t nodes
   out.depth_cutoff = komori::g_depth_cutoff.load();
   out.probe_cap = g_searcher.ProbeCapped();
   out.line_probe_cap = g_searcher.LineProbeCapped();
-  g_table_after_cutoff = g_table_after_cutoff || out.depth_cutoff;
   out.overflow = komori::g_move_overflow.load();
   out.min_certified = g_searcher.MinLengthCertified();
   if (out.state == komori::NodeState::kProven) {
@@ -1186,7 +1201,6 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   }
 
   g_batch_mode = true;
-  g_table_after_cutoff = false;
   std::string line;
   while (std::getline(*in, line)) {
     if (!line.empty() && line.back() == '\r') {
@@ -1243,6 +1257,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     g_canon_budget = nodes;
     g_f1_mode = rulef == 1;
     g_f1_budget = g_canon_budget;
+    // listMoves and PV validation also run on the batch caller, outside Thread::search.
+    komori::rule_f::ClearFutileMemo();
     komori::g_rule_f_memo.store(g_f1_mode);
     // F2 の判定の覚え: USI_Hash の 1/16（1 エントリ約 48 バイト）。スレッドごとの覚えなので、threads=N ではその 1/N
     komori::g_rule_f_memo_cap.store(std::max<std::size_t>(
@@ -1271,15 +1287,13 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     g_option.nodes_limit = nodes == 0 ? std::numeric_limits<std::uint64_t>::max() : nodes;
     g_searcher.SetOption(g_option);
     const auto tc0 = std::chrono::steady_clock::now();
-    ClearTableUnlessKept(extra.keep_table);
+    if (!extra.keep_table) g_searcher.Clear();
     const auto clear_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - tc0);
     komori::tt::g_gc_count_regular.store(0);
     komori::tt::g_tt_full_evictions.store(0);
     komori::tt::g_gc_count_repetition.store(0);
     g_search_result = komori::NodeState::kUnknown;
 
-    komori::g_move_overflow.store(false);
-    komori::g_depth_cutoff.store(false);
     Search::LimitsType limits;
     limits.mate = INT32_MAX;
     const auto t0 = std::chrono::steady_clock::now();
@@ -1290,7 +1304,6 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     const auto state = g_search_result;
     const auto searched = Threads.nodes_searched() - g_canon_nodes - g_f1_kh_nodes;
     const bool depth_cutoff = komori::g_depth_cutoff.load();
-    g_table_after_cutoff = g_table_after_cutoff || depth_cutoff;
     std::string verdict = "unknown";
     if (state == komori::NodeState::kProven) {
       verdict = "mate";

@@ -209,7 +209,10 @@ class LocalExpansion {
             next_dep = delayed_move_list_.Prev(*next_dep);
           }
 
-          if (!i_is_skipped && !or_node_ && first_search && result.GetUnknownData().is_first_visit) {
+          // SearchImpl checks the depth only after this constructor. At the limit
+          // both Node stacks are full, so even a temporary evasion would overflow.
+          if (!i_is_skipped && !or_node_ && first_search && result.GetUnknownData().is_first_visit &&
+              n.GetDepth() < kDepthMax) {
             nn.DoMove(move.move);
             if (auto res = detail::CheckObviousFinalOrNode(nn); res.has_value()) {
               result = *res;

@@ -15,8 +15,14 @@ Started 2026-11-30 (owner: 「普通にforkして開発を始めて良い」).
 
 Both use the upstream Makefile (`normal`, `TARGET_CPU=AVX2`, `YANEURAOU_EDITION=USER_ENGINE`) with `OBJDIR` and
 `TARGET` under `build/`. Never run the upstream `make clean` without `OBJDIR`: its default `OBJDIR` is `..`.
-MSVC does not compile KomoringHeights (template overloads in `ranges.hpp`, and the `Entry` bit-field layout exceeds
-64 bytes), so it is not used. On vast / any Ubuntu 22.04: `cd source && make -j normal COMPILER=g++ TARGET_CPU=AVX2
+The local review build also links with MSVC 19.44 x64 (C++20, /utf-8 /O2 /arch:AVX2, UNICODE, _UNICODE, NDEBUG,
+USER_ENGINE, USE_AVX2, USE_BMI2, advapi32.lib, /STACK:134217728). Use the same USER_ENGINE source list as the
+Makefile. The empty bases on MateLenImpl need MSVC's empty_bases attribute to keep both TT size assertions.
+For the standalone boundary test, link `tsume-tools/test_search_limits.cpp` in place of `main.cpp`. Run it under
+a timeout to catch a GC loop. `TEST_BATCH_ONLY=boundary` selects the batch regressions in test_batch.py.
+The production Windows toolchain remains llvm-mingw.
+
+On vast / any Ubuntu 22.04: `cd source && make -j normal COMPILER=g++ TARGET_CPU=AVX2
 YANEURAOU_EDITION=USER_ENGINE OBJDIR=../build/obj TARGET=../build/kh-tsume`.
 
 The docker image was made with `docker run` + `apt-get install -y --no-install-recommends g++ make` + `docker commit`
@@ -548,17 +554,19 @@ One round (gpt-5.6-sol, medium; TSUME `reports/work/kh-fork-1130/codex-review-12
 - **Depth cutoff and keepTable.** The depth limit (`kDepthMax` = 4000) returns a repetition starting at depth 0; at
   the root it becomes an ordinary disproof and is written to the regular table. The question itself answers
   `unknown` (`depthCutoff`), but a later question with `keepTable` (or a later MultiPV child) could read that entry as
-  final. tsume-batch now clears the table before the next search, even with `keepTable`, after any question or
-  MultiPV child that hit the cutoff (`ClearTableUnlessKept`). Without a cutoff nothing changes (cycle set identical in
-  questions and nodes). Untested: no position at hand reaches depth 4000 (none in the cycle set, the 2,403-row set or
-  the records), a build with a smaller `kDepthMax` crashes on deeper searches (arrays assume 4000), and a test hook
-  would need a runtime option, which the owner rule forbids.
-- **"Unbounded" means 4000 plies.** Every unbounded nomate in KomoringHeights means "no mate within 4000 plies"
-  (`kDepthMaxMateLen`); a mate longer than that is reported as no mate. The rulef=1 no-mate pre-check (06d9d9b6) reads
-  such an F2 no-mate as "no mate at any length". It is sound for the bounds it is used with (maxlen 17 to 41, rule B's
-  deep cap): rule F never changes whether a position is mate, and an F1 mate of L rule-F plies is an F2 mate of at
-  most about 8 L plies, because the replies F1 drops are interposition chains on one checking line (each capture
-  shortens the line, so at most 7 nested drops per defence node, 2 plies each); 8 x 41 is far below 4000.
+  final. The original fix cleared the table before the next batch search. The current code clears it as soon as
+  workers finish after a cutoff or a truncated move list, including during reconstruction.
+- **Correction to the original 4000-ply analysis.** `kDepthMaxMateLen` is a sentinel. Subtracting one from it
+  leaves it unchanged (see `MateLenImpl::operator-`). The remaining bound never expires on descent from that
+  sentinel. A physical depth cutoff in SearchImpl is different. It invalidates a negative answer and prevents
+  shortest-line certification. LocalExpansion is constructed *before* SearchImpl, so at that depth it must skip
+  its speculative evasion. Both Node stacks are already full.
+
+A kept TT also assumes that the attacker color and total material by base piece are unchanged. Its key stores
+the board and attacker hand, from which the defender hand can only be inferred under that assumption. NewSearch
+checks both invariants. Missing material stays missing in the engine protocol. The TSUME caller supplies the
+strict complement. The batch parser rejects excessive material, duplicate kings, malformed hand counts and
+moves with invalid suffixes. A lone defending king to move must be in check at the end of the supplied moves.
 
 Tests added: test_batch check 28 (keepTable within one rule: maxlen 3, 9, 1, none, 5, 11, 3 in one process, and post
 MinLength / None alternating; verdicts and certified lengths equal the cleared table's) and the unit test

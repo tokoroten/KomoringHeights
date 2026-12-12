@@ -164,9 +164,18 @@ void KomoringHeights::NewSearch(const Position& n, bool is_root_or_node) {
   const Node node{nn, is_root_or_node};
 
   // TSUME fork: 表を作ったときと規則が違えば（tsume-batch のあとの go mate など）、表を消す
-  if (tt_rule_tag_ != RuleTag()) {
+  // TT keys omit the defending hand and the attacker's color. They are
+  // implicit only within a search tree with a fixed material inventory.
+  auto material = CollectHand(n);
+  for (Square sq = SQ_ZERO; sq < SQ_NB; ++sq) {
+    const auto pt = raw_type_of(n.piece_on(sq));
+    if (pt != NO_PIECE_TYPE) add_hand(material, pt);  // excludes kings
+  }
+  if (tt_rule_tag_ != RuleTag() || tt_material_ != material || tt_attacker_ != node.OrColor()) {
     tt_.Clear();
     tt_rule_tag_ = RuleTag();
+    tt_material_ = material;
+    tt_attacker_ = node.OrColor();
   }
   tt_.NewSearch();
   {
@@ -231,15 +240,14 @@ std::pair<NodeState, MateLen> KomoringHeights::SearchMainLoop(Node& n) {
 
   for (Depth i = 0; i < kDepthMax; ++i) {
     const auto result = SearchEntry(n, len);
-    const auto old_score = score_;
-    const auto score = Score::Make(option_.score_method, result, n.IsRootOrNode());
-
     if (monitor_.ShouldStop()) {
       break;
     }
 
+    Score old_score{};
     if (tl_thread_id == 0) {
-      score_ = score;
+      old_score = score_;
+      score_ = Score::Make(option_.score_method, result, n.IsRootOrNode());
     }
     // TSUME fork: score_ などを読むので、スレッド 0 だけが作る（ほかのスレッドは使わない）
     const auto info = tl_thread_id == 0 ? CurrentInfo() : UsiInfo{};
@@ -526,6 +534,10 @@ std::vector<Move> KomoringHeights::GetMatePath(Node& n, MateLen len, bool exact,
   std::vector<Move> best_moves;
   pv_search_ = true;
   while (len.Len() > 0) {
+    if (n.GetDepth() >= kDepthMax) {
+      g_depth_cutoff.store(true, std::memory_order_relaxed);
+      break;
+    }
     // 1手詰はTTに書かれていない可能性があるので先にチェックする
     const auto [move, hand] = CheckMate1Ply(n);
     if (move != MOVE_NONE) {
@@ -827,6 +839,7 @@ rule_f1::Result KomoringHeights::RuleF1Solve(const Position& root,
     const bool ok = graph_builder.Build(n, result.len, built);
     if (!overflow_before && g_move_overflow.load()) {
       // グラフの段だけで手の一覧が 110 手を越えた（切り詰めた一覧のグラフは使えない）: グラフだけ捨て、主線の答えは残す
+      tt_.Clear();  // helpers are parked; no truncated entry may survive
       g_move_overflow.store(false);
       graph->error = "overflow";
       graph->nodes = Threads.nodes_searched() - graph_start;

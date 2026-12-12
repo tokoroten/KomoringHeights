@@ -4,6 +4,7 @@
 #ifndef KOMORI_PNDN_ESTIMATION_HPP_
 #define KOMORI_PNDN_ESTIMATION_HPP_
 
+#include <array>
 #include <random>
 #include <utility>
 
@@ -13,9 +14,10 @@
 namespace komori {
 namespace detail {
 /// 駒のざっくりとした価値。スレッドごとに微妙に乱数を加えたいので thread_local にしている。
-thread_local inline int tl_pt_values[] = {
+inline constexpr std::array<int, 16> kBasePtValues = {
     0, 10, 20, 20, 30, 50, 50, 50, 80, 50, 50, 50, 50, 80, 80, 80,
 };
+thread_local inline auto tl_pt_values = kBasePtValues;
 
 /// df-pn+ で用いるパラメータたち
 struct DfpnPlusParameters {
@@ -46,6 +48,9 @@ thread_local inline DfpnPlusParameters tl_dfpn_plus_parameters;
  * @param thread_id スレッド番号
  */
 inline void InitBriefEvaluation(std::uint32_t thread_id) {
+  // Batch workers survive across searches. Always perturb the same baseline.
+  detail::tl_pt_values = detail::kBasePtValues;
+  detail::tl_dfpn_plus_parameters = {};
   // デフォルトで設定しているパラメータはシングルスレッド版の（ほぼ）最適値なので、乱数を加える必要はない
   if (thread_id != 0) {
     std::mt19937 mt(thread_id);

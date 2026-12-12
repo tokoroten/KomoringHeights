@@ -24,8 +24,8 @@ inline std::atomic<std::uint64_t> g_gc_count_repetition{0};
  * `std::unordered_map<std::pair<Key, Depth>>` のような機能を実装するが、内部はただの配列（std::vector）で
  * 実装されている。ハッシュ値が衝突したときは、線形走査により格納するインデックスを求める。
  *
- * LookUp速度を高速に保つために、置換表の高々 30% しか要素を格納しない。メモリ使用率が 30% を超えた場合、
- * Garbage Collectionにより古いエントリを消す。
+ * GC は新規挿入数を基準に古い経路を消す。既存の経路の更新で世代が新しくなるため、
+ * 使用率の目安は 30% だが、満杯になる場合もある。
  *
  * @note `std::unordered_map` を用いるより、`std::vector` + 線形走査法をしたほうが `Contains()` の速度が 20% ほど
  *       高速化できる。ただし、`Insert()` の速度が 20% ほど遅くなっているので注意。実用上は、
@@ -117,9 +117,16 @@ class RepetitionTable {
     const MateLen16 len16{len};
 
     const std::lock_guard lock(lock_);
-    auto index = StartIndex(path_key);
+    const auto start = StartIndex(path_key);
+    auto index = start;
     while (hash_table_[index].key != kEmptyKey && hash_table_[index].key != path_key) {
       index = Next(index);
+      if (index == start) {
+        // Refreshes can keep every generation alive. Replace the home
+        // slot under the same lock and count it as a new insertion.
+        hash_table_[index].key = kEmptyKey;
+        break;
+      }
     }
 
     if (hash_table_[index].key == kEmptyKey) {
@@ -155,13 +162,17 @@ class RepetitionTable {
   std::optional<std::pair<Depth, MateLen>> Contains(Key path_key, MateLen len) const {
     const MateLen16 len16{len};
     const std::shared_lock lock(lock_);
-    for (auto index = StartIndex(path_key); hash_table_[index].key != kEmptyKey; index = Next(index)) {
+    const auto start = StartIndex(path_key);
+    auto index = start;
+    do {
+      if (hash_table_[index].key == kEmptyKey) break;
       const auto table_len = hash_table_[index].len16;
       // table_len が記録されている => 詰みまでには少なくとも table_len+1 手以上かかる
       if (hash_table_[index].key == path_key && table_len >= len16) {
         return std::make_pair(hash_table_[index].depth, MateLen{table_len});
       }
-    }
+      index = Next(index);
+    } while (index != start);
 
     return std::nullopt;
   }
