@@ -26,7 +26,8 @@ Checks
  10. Small budgets (1..200 nodes) never answer against the full search, and every mate PV is complete (replayed
      from the root to a mate); mateLenMinimal is reported with MinLength.
  12. ufz=allow (pawn-drop mate legal): a pawn-drop mate in 1 is found (the 1-ply mate routine has no pawn drops);
-     the question's "ufz" overrides the batch argument; on the questions of check 1 without an attacker king, a mate
+     a question's "ufz": "forbid" overrides the harness default "ufz": "allow" (run_batch, QUESTION_DEFAULTS; the
+     batch argument ufz= was removed 2026-12-18); on the questions of check 1 without an attacker king, a mate
      under the real rule stays a mate and a no-mate under the relaxed rule stays a no-mate under the real rule
      (relaxing only adds attacker moves); answers carry "ufz" only when allowed.
  13. multipv=N: every root check is listed in USI order with a verdict; each entry equals a plain question on the
@@ -112,6 +113,9 @@ only them.
      solution and a reason under 30,000 nodes; "graph": false writes no graph field. TEST_BATCH_ONLY=graph runs only it.
  34. keepTable across material changes, malformed SFEN / USI and defence root recovery.
      TEST_BATCH_ONLY=boundary runs only this check.
+ 35. in= / out= (2026-12-18, docs/tsume/OPTIONS.md): questions read from a file and answered into a file equal the
+     stdin / stdout answers but for wall times; an in= file that does not exist stops the batch with "cannot open".
+     TEST_BATCH_ONLY=files runs only this check.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -123,15 +127,24 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = 0x08000000 | 0x00004000 if os.name == 'nt' else 0
 
 
+# Question fields that were also batch arguments: post (removed 2026-12-02), ufz, multipv, maxlen and pv (removed
+# 2026-12-18, docs/tsume/OPTIONS.md). In the checks' "extra" strings they still read as defaults: run_batch puts
+# them into every JSON question that has no such field of its own.
+QUESTION_DEFAULTS = ('post', 'ufz', 'multipv', 'maxlen', 'pv')
+
+
+def question_value(key, val):
+    """The JSON value of a question field written as key=val (maxlen and numeric multipv are numbers)."""
+    if key == 'maxlen' or (key == 'multipv' and val != 'all'):
+        return int(val)
+    return val
+
+
 def run_batch(binary, lines, hash_mb, extra='', expect=None, timeout=None, raw=False):
-    """Answers of one tsume-batch process. "post=X" in extra is not a batch argument (it was removed 2026-12-02):
-    it is put into every JSON question that has no "post" of its own (raw=True sends extra as it is)."""
+    """Answers of one tsume-batch process. A QUESTION_DEFAULTS word "key=X" in extra is not a batch argument: it
+    is put into every JSON question that has no "key" of its own (raw=True sends extra as it is)."""
     if not raw:
-        words = extra.split()
-        posts = [w[5:] for w in words if w.startswith('post=')]
-        extra = ' '.join(w for w in words if not w.startswith('post='))
-        if posts:
-            lines = [with_post(x, posts[-1]) for x in lines]
+        extra, lines = split_question_defaults(extra, lines)
     command = f'tsume-batch hash={hash_mb} {extra}'.strip()
     if binary.startswith('docker:'):
         cmd = ['docker', 'run', '--rm', '-i', '--cpus', '2', '-v', 'E:/GitHub/KomoringHeights:/src', 'kh-build:jammy',
@@ -152,14 +165,29 @@ def run_batch(binary, lines, hash_mb, extra='', expect=None, timeout=None, raw=F
     return out
 
 
-def with_post(line, post):
+def split_question_defaults(extra, lines):
+    """(the batch arguments of extra, lines with the QUESTION_DEFAULTS words of extra put into each question)"""
+    words = extra.split()
+    defaults = {}
+    for w in words:
+        key, eq, val = w.partition('=')
+        if eq and key in QUESTION_DEFAULTS:
+            defaults[key] = question_value(key, val)
+    extra = ' '.join(w for w in words if w.partition('=')[0] not in QUESTION_DEFAULTS)
+    if defaults:
+        lines = [with_defaults(x, defaults) for x in lines]
+    return extra, lines
+
+
+def with_defaults(line, defaults):
     try:
         q = json.loads(line)
     except ValueError:
         return line
-    if not isinstance(q, dict) or 'post' in q:
-        return line
-    return json.dumps(dict(q, post=post))
+    missing = {k: v for k, v in defaults.items() if k not in q} if isinstance(q, dict) else {}
+    if not missing:
+        return line     # sent as written (escapes and all), as before
+    return json.dumps({**missing, **q})
 
 
 def run_lines(binary, command, text):
@@ -481,9 +509,9 @@ def review_checks(binary, hash_mb):
     cases19 = [('maxlen=4', 'nodes=1000000', {'sfen': s_m5, 'maxlen': 4}, s_m5),
                ('maxlen=0', 'nodes=1000000', {'sfen': s_g, 'maxlen': 0}, s_g),
                ('multipv maxlen', 'nodes=1000000', {'sfen': s_m5, 'multipv': 'all', 'maxlen': 3}, s_m5),
-               ('ufz=allow', 'nodes=1000000 ufz=allow', {'sfen': s_ufz}, s_ufz),
+               ('ufz=allow', 'nodes=1000000', {'sfen': s_ufz, 'ufz': 'allow'}, s_ufz),
                ('rulef=2', 'nodes=10000000 rulef=2', {'sfen': OWNER}, OWNER),
-               ('rulef=1', 'nodes=10000000 rulef=1 pv=canonical', {'sfen': OWNER}, OWNER)]
+               ('rulef=1', 'nodes=10000000 rulef=1', {'sfen': OWNER, 'pv': 'canonical'}, OWNER)]
     for name, args, q, s in cases19:
         got = go_mate_after_batch(binary, args, {'id': 1, **q}, s)
         if got != base[s]:
@@ -729,6 +757,28 @@ def boundary_check(binary, hash_mb):
     return int(bool(problems))
 
 
+def files_check(binary, hash_mb):
+    """Check 35: the batch arguments in= / out=."""
+    import tempfile
+    qs = [{'id': 'm5', 'sfen': '7pk/9/6S2/7N1/9/9/9/9/9 b BP2rb4g3s3n4l16p 1', 'post': 'MinLength'},
+          {'id': 'g', 'sfen': '4k4/9/4P4/9/9/9/9/9/9 b G2r2b3g4s4n4l17p 1', 'rulef': 1, 'pv': 'canonical',
+           'post': 'MinLength'},
+          {'id': 'none', 'sfen': '8k/9/9/9/9/9/9/9/9 b P 1'}]
+    lines = [json.dumps(q) for q in qs]
+    drop = lambda a: {k: v for k, v in a.items() if k not in ('ms', 'clearMs')}  # noqa: E731
+    want = [drop(a) for a in run_batch(binary, lines, hash_mb, 'nodes=100000')]
+    with tempfile.TemporaryDirectory() as d:
+        qi, ai = os.path.join(d, 'q.jsonl'), os.path.join(d, 'a.jsonl')
+        with open(qi, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(''.join(x + '\n' for x in lines))
+        run_lines(binary, f'tsume-batch hash={hash_mb} nodes=100000 in={qi} out={ai}', '')
+        got = [drop(json.loads(x)) for x in open(ai, encoding='utf-8') if x.startswith('{')]
+        missing = run_lines(binary, f'tsume-batch hash={hash_mb} in={os.path.join(d, "absent.jsonl")}', '')
+    ok = got == want and any('cannot open' in x for x in missing)
+    print(f'35. in= / out=: {len(got)} answers, equal to stdin {got == want}', 'ok' if ok else 'FAIL')
+    return int(not ok)
+
+
 def main():
     binary = sys.argv[1]
     hash_mb = int(sys.argv[2]) if len(sys.argv) > 2 else 1024
@@ -746,6 +796,10 @@ def main():
         sys.exit(1 if fails else 0)
     if os.environ.get('TEST_BATCH_ONLY') == 'graph':
         fails = graph_check(binary, hash_mb)
+        print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
+        sys.exit(1 if fails else 0)
+    if os.environ.get('TEST_BATCH_ONLY') == 'files':
+        fails = files_check(binary, hash_mb)
         print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
         sys.exit(1 if fails else 0)
     if os.environ.get('TEST_BATCH_ONLY') == 'threads':
@@ -856,7 +910,8 @@ def main():
     arg_ok = 'rulef must be 0, 1 or 2' in text
     _, text2 = run_batch(binary, ['{"id": 1, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}'], hash_mb, 'nodes=abc', expect=0)
     arg_ok = arg_ok and 'bad tsume-batch argument' in text2
-    for removed in ('pvnodes=1000', 'clearlog=0', 'cert=1', 'multipvnodes=10', 'post=MinLength'):
+    for removed in ('pvnodes=1000', 'clearlog=0', 'cert=1', 'multipvnodes=10', 'post=MinLength', 'ufz=allow',
+                    'multipv=3', 'maxlen=5', 'pv=canonical'):
         _, text3 = run_batch(binary, ['{"id": 1, "sfen": "8k/9/9/9/9/9/9/9/9 b G 1"}'], hash_mb, removed, expect=0,
                              raw=True)
         arg_ok = arg_ok and 'bad tsume-batch argument' in text3
@@ -1223,6 +1278,7 @@ def main():
     fails += threads_line_check(binary, hash_mb)
     fails += graph_check(binary, hash_mb)
     fails += boundary_check(binary, hash_mb)
+    fails += files_check(binary, hash_mb)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)
 

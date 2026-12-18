@@ -164,6 +164,7 @@ struct EngineOption {
   /// 探索結果を info string で出さない。ベンチマーク用のため `USI::OptionsMap` には登録しない
   bool silent{false};
   /// TSUME fork: NodesLimit を 1 ノード単位で確かめる（時間による打ち切りもしない）。1 スレッドで決定的になる。
+  /// tsume-batch だけが入れる（USI のオプション ExactNodesLimit は 2026-12-18 に外した。上流への PR の枝には残る）
   bool exact_nodes_limit{false};
   /// TSUME fork: 根からの詰み手数の上限（負なら上限なし）。根から len 手以内の詰みだけを探す（tsume-batch の maxlen）
   std::int32_t root_max_len{-1};
@@ -183,7 +184,6 @@ struct EngineOption {
     o["PvInterval"] << USI::Option(1000, 0, 1000000);
 
     o["RootIsAndNodeIfChecked"] << USI::Option(true);
-    o["ExactNodesLimit"] << USI::Option(false);
 
 #if defined(USE_DEEP_DFPN)
     o["DeepDfpnPerMile"] << USI::Option(5, 0, 10000);
@@ -212,7 +212,6 @@ struct EngineOption {
     nodes_limit = detail::MakeInfIfNotPositive(detail::ReadOption(o, "NodesLimit"));
     pv_interval = detail::MakeInfIfNotPositive(detail::ReadOption(o, "PvInterval"));
     root_is_and_node_if_checked = (detail::ReadOption(o, "RootIsAndNodeIfChecked") != 0);
-    exact_nodes_limit = (detail::ReadOption(o, "ExactNodesLimit") != 0);
 
 #if defined(USE_DEEP_DFPN)
     if (auto val = detail::ReadOption(o, "DeepDfpnPerMile"); val > 0) {

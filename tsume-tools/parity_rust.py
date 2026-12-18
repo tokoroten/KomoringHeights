@@ -47,12 +47,12 @@ def load_records(d):
 
 
 def run_kh(exe, work, tag, questions, args, jobs):
-    # post is a question field (the batch argument was removed 2026-12-02)
+    # post and pv are question fields (their batch arguments were removed 2026-12-02 and 2026-12-18)
     words = args.split()
-    post = [w[5:] for w in words if w.startswith('post=')]
-    args = ' '.join(w for w in words if not w.startswith('post='))
-    if post:
-        questions = [dict(q, post=post[-1]) for q in questions]
+    fields = {w.partition('=')[0]: w.partition('=')[2] for w in words if w.partition('=')[0] in ('post', 'pv')}
+    args = ' '.join(w for w in words if w.partition('=')[0] not in ('post', 'pv'))
+    if fields:
+        questions = [{**fields, **q} for q in questions]
     qpath = os.path.join(work, f'{tag}-questions.jsonl')
     apath = os.path.join(work, f'{tag}-answers.jsonl')
     with open(qpath, 'w', encoding='utf-8', newline='\n') as f:

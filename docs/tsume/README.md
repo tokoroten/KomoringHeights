@@ -34,7 +34,8 @@ The docker image was made with `docker run` + `apt-get install -y --no-install-r
   equal elements is implementation-defined, so libc++ builds (llvm-mingw, macOS) explored in a different order from
   the official 1.1.0 binaries (MSYS2 mingw64, libstdc++): same verdicts, different node counts (15 of 95 sample
   positions). `PortableSort` reproduces the libstdc++ introsort step by step; it is used on every platform.
-- **Exact node limit** (USI option `ExactNodesLimit`, always on in batch mode). 1.1.0 checks `NodesLimit` every ~100 ms
+- **Exact node limit** (always on in batch mode; the USI option `ExactNodesLimit` that switched it was removed from
+  this line on 2026-12-18, `OPTIONS.md`, and stays on the upstream PR branch). 1.1.0 checks `NodesLimit` every ~100 ms
   (a periodic alarm), so the stop point varies. Now thread 0 compares the node count with the limit at every
   `ShouldStop()` call and never stops on time. One thread, the same budget: the same stop node (it can pass the
   budget by a few nodes, always by the same amount: budget 54,321 stops at 54,327 on Windows and Linux).
@@ -50,10 +51,11 @@ The docker image was made with `docker run` + `apt-get install -y --no-install-r
 ## Batch mode (`tsume-batch`)
 
 ```
-kh-tsume "tsume-batch hash=256 nodes=20000000 rulef=1 pv=canonical in=questions.jsonl out=answers.jsonl" , quit
+kh-tsume "tsume-batch hash=256 nodes=20000000 rulef=1 in=questions.jsonl out=answers.jsonl" , quit
 ```
 
-Arguments (2026-12-02; an unknown argument stops the batch with "bad tsume-batch argument"):
+Arguments (2026-12-18; an unknown argument stops the batch with "bad tsume-batch argument"). The inventory of every
+option the fork adds, who sets it and which test reaches it is `OPTIONS.md`:
 
 | Argument | Meaning | Caller in normal use |
 | --- | --- | --- |
@@ -61,8 +63,11 @@ Arguments (2026-12-02; an unknown argument stops the batch with "bad tsume-batch
 | `nodes` | default budget of a question (0 = unlimited); the search, its shortening and the rule-F / canonical reconstruction each get it | TSUME driver, Rust oracle |
 | `rulef` | 0 (default), 2 (rule F2), 1 (rule F classical, F1 + F2) | Rust oracle (the driver per question) |
 | `threads` | search threads of a question (default 1); with rulef=1 / pv=canonical the helpers also share the F1 oracle's table (`mt-line.md`) | Rust oracle (`--rule-b-oracle-threads`), TSUME driver (stage 3, main line) |
-| `ufz`, `multipv`, `maxlen`, `pv` | defaults of the question fields of the same name | (per question) |
-| `in`, `out` | files instead of stdin / stdout (with stdout, non-JSON diagnostic lines may appear) | dev tools (`tsume-tools/*.sh`, `parity_rust.py`) |
+| `in`, `out` | files instead of stdin / stdout (with stdout, non-JSON diagnostic lines may appear) | dev tools (`parity_rust.py`, `graph_parity.py`, `bench_m1.sh`, `paired-linux.sh`) |
+| `probefloor`, `probepernode` | the probe cap's floor and steps per node (defaults 256M / 256): test hooks, see "Probe cap" | test_batch checks 30 and 31 only |
+
+`ufz`, `multipv`, `maxlen` and `pv` are question fields only: their batch arguments (defaults of the question
+fields) were removed on 2026-12-18, since every caller sends them per question.
 
 Input ends at EOF or a line `end`.
 
@@ -149,7 +154,7 @@ afresh (review item 2). The review's fixtures are unit tests: `RuleFTest.NoPromo
 
 ### ufz=allow (pawn-drop mate legal)
 
-- `tsume-batch ufz=allow` or `"ufz": "allow"` / `true` in a question (the question wins). The normal USI path keeps
+- `"ufz": "allow"` / `true` in a question. The normal USI path keeps
   the real rule (the USI options `RuleF2` / `PawnDropMateLegal` were removed 2026-12-02; the upstream port re-adds USI
   options on its own branch). Answers carry `"ufz":"allow"` only when allowed.
 - Implementation: a global `g_pawn_drop_mate_legal` (position.h); `Position::legal_drop()` answers true under it. That
@@ -171,7 +176,7 @@ afresh (review item 2). The review's fixtures are unit tests: `RuleFTest.NoPromo
 
 ### multipv=N (listing of the root's checks)
 
-`tsume-batch multipv=N` or `"multipv": N` in a question. The root must be an attack
+`"multipv": N` in a question. The root must be an attack
 node. The root's checks are KomoringHeights' own OR-node `MovePicker` (CHECKS_ALL then legality, so a board move and
 its promotion are two checks; pawn, bishop and rook non-promotions are generated), sorted by USI byte order, and
 searched in that order, each as a question of its own on the position after the check (an AND root, a cleared table,
@@ -212,7 +217,7 @@ like any other mate (`mateLen` 1, `lenMinimal` true); under ufz=allow a pawn-dro
 
 ### pv=canonical (TSUME's designated main line) and listMoves
 
-`tsume-batch pv=canonical` or `"pv": "canonical"` in a question (default `kh`: KomoringHeights' own PV,
+`"pv": "canonical"` in a question (default `kh`: KomoringHeights' own PV,
 described below). Only with `post=MinLength`, and only when the shortening finished (`mateLenMinimal`):
 the PV is TSUME's **designated main line** (`docs/rules.md` "Designated main line", Rust `exact.rs`
 `designated_main_line`), built by `rule_f1.hpp` `MainLine` from bounded questions (`KomoringHeights::ProveWithin`,
@@ -478,7 +483,7 @@ mate beyond L spend the whole 200,000. test_batch check 26 keeps the example; th
 unchanged row by row (PASS 128, identical questions and nodes), the f1-testset-v2 gate is unchanged (its questions
 have no bound).
 
-## Options pruned (owner 2026-12-02)
+## Options pruned (owner 2026-12-02; a second pass on 2026-12-18 is in `OPTIONS.md`)
 
 Owner rule: keep only options a real caller switches in normal use; a measured winner becomes the code, a loser is
 deleted (its record stays in TSUME's `reports/work`); experiments use a branch or a compile-time constant.

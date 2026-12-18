@@ -725,15 +725,6 @@ class Oracle {
         const auto low = static_cast<std::uint32_t>(m1) & 0xffffU;
         for (const Move m : moves) {
           if ((static_cast<std::uint32_t>(m) & 0xffffU) == low) {
-#if defined(KOMORI_VERIFY_ESCAPE)
-            n.DoMove(m);
-            const bool mated = MoveList<LEGAL_ALL>(n.Pos()).size() == 0;
-            n.UndoMove();
-            if (!mated) {
-              sync_cout << "info string error: mate_1ply " << n.Pos().sfen() << " " << USI::move(m) << sync_endl;
-              std::abort();
-            }
-#endif
             pure_ = true;
             return Tri::kYes;
           }
@@ -751,12 +742,6 @@ class Oracle {
     bool pure = false;
     const Tri other = Visit2(n, moves, Order(n, moves, true, bound), bound, [&](std::size_t i) {
       if (bound == 1 && KingEscapesAfter(n.Pos(), moves[i])) {
-#if defined(KOMORI_VERIFY_ESCAPE)
-        if (Child(n, moves[i], 0) == Tri::kYes) {
-          sync_cout << "info string error: KingEscapesAfter " << n.Pos().sfen() << " " << USI::move(moves[i]) << sync_endl;
-          std::abort();
-        }
-#endif
         return false;  // 王手のあと玉が逃げられる: 0 手では詰まない
       }
       result = Or3(result, Child(n, moves[i], bound - 1));
@@ -808,21 +793,9 @@ class Oracle {
         }
         for (const auto& m : legal) {
           if (!rule_f::IsFutileDrop(pos, s, m.move, 0)) {
-#if defined(KOMORI_VERIFY_ESCAPE)
-            if (Moves(n)->empty()) {
-              sync_cout << "info string error: futile leaf no " << pos.sfen() << sync_endl;
-              std::abort();
-            }
-#endif
             return Tri::kNo;
           }
         }
-#if defined(KOMORI_VERIFY_ESCAPE)
-        if (!Moves(n)->empty()) {
-          sync_cout << "info string error: futile leaf " << pos.sfen() << sync_endl;
-          std::abort();
-        }
-#endif
         pure_ = false;  // 応手はすべて無駄合（合法手はある）
         return pos.in_check() ? Tri::kYes : Tri::kNo;
       }

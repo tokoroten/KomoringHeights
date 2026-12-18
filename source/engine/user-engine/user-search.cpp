@@ -280,10 +280,12 @@ void Thread::search() {
 // ---------------------------------------------------------------------------
 // TSUME fork: batch mode
 //
-//   tsume-batch [hash=<MB>] [nodes=<default budget>] [in=<path>] [out=<path>]
-//               [rulef=0|1|2] [threads=<N>] [ufz=forbid|allow] [multipv=<N>|all] [maxlen=<plies>] [pv=kh|canonical]
+//   tsume-batch [hash=<MB>] [nodes=<default budget>] [in=<path>] [out=<path>] [rulef=0|1|2] [threads=<N>]
 //               [probefloor=<steps>] [probepernode=<steps>]  (the probe cap, search_monitor.hpp; defaults 256M
-//               and 256; test_batch lowers them to reach the cap inside shortening and the F1 / canonical oracle)
+//               and 256; test hooks only: test_batch lowers them to reach the cap inside shortening and the F1 /
+//               canonical oracle)
+// ufz, multipv, maxlen and pv are question fields only (the batch arguments of the same names were removed
+// 2026-12-18: no caller set them; docs/tsume/OPTIONS.md).
 //
 // Reads one JSON object per line (stdin or in=), answers one JSON object per line (stdout or out=), until EOF or a
 // line "end". Each question is searched with 1 thread (threads=N: one shared table; under rulef=1 / pv=canonical the
@@ -298,8 +300,8 @@ void Thread::search() {
 //                (the question's budget, 0 = unlimited: the search, the shortening (post) and the reconstruction of
 //                rule F's length and main line (rulef=1) or of the canonical line (pv=canonical) each get it), optional
 //                "rulef" (0; 2: rule F2, futile interpositions are no replies; 1: rule F classical = F1 + F2, lengths and
-//                main line from rule_f1.hpp after the F2 search), "ufz", "multipv", "maxlen", "pv",
-//                "listMoves" (override the batch arguments; listMoves: "rootMoves", the root's moves in USI order),
+//                main line from rule_f1.hpp after the F2 search; overrides the batch's rulef), "ufz", "multipv",
+//                "maxlen", "pv", "listMoves" (listMoves: "rootMoves", the root's moves in USI order),
 //                "keepTable" (true: do not clear the table before this question; MultiPV children share it too),
 //                "post" ("None" (default) | "UpperBound" | "MinLength": the shortening after the search; a question
 //                field only, so one process serves TSUME's verdict and length questions and they share the table).
@@ -1037,12 +1039,8 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   std::string out_path;
   int rulef_default = 0;
   std::uint64_t threads = 1;
-  bool ufz_default = false;
-  std::uint64_t multipv_default = 0;
   std::uint64_t probe_floor = komori::detail::kProbeStepsFloor;
   std::uint64_t probe_per_node = komori::detail::kProbeStepsPerNode;
-  bool canon_default = false;
-  std::int64_t maxlen_default = -1;
   std::string arg;
   // 例外は使えない（-fno-exceptions）ので、数は DecodeUint で読む
   bool bad_arg = false;
@@ -1075,43 +1073,12 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     } else if (key == "threads") {
       read_uint(val, threads);
       threads = std::max<std::uint64_t>(1, std::min<std::uint64_t>(threads, 512));
-    } else if (key == "ufz") {
-      // 打ち歩詰めを合法とする（allow）か、本来の規則（forbid、既定）か
-      if (val == "allow" || val == "1" || val == "true") {
-        ufz_default = true;
-      } else if (val == "forbid" || val == "0" || val == "false") {
-        ufz_default = false;
-      } else {
-        bad_arg = true;
-      }
-    } else if (key == "multipv") {
-      if (val == "all") {
-        multipv_default = std::numeric_limits<std::uint64_t>::max();
-      } else {
-        read_uint(val, multipv_default);
-      }
-    } else if (key == "maxlen") {
-      std::uint64_t v = 0;
-      read_uint(val, v);
-      if (v >= static_cast<std::uint64_t>(komori::kDepthMax)) {
-        bad_arg = true;
-      }
-      maxlen_default = static_cast<std::int64_t>(v);
     } else if (key == "probefloor") {
       // 置換表を読む仕事の上限（search_monitor.hpp）。既定 256M 歩と 1 局面 256 歩。test_batch が小さくして、短縮や
       // 手順の組み立ての途中で上限に当たる経路を試す（このまとめ流しの間だけ）
       read_uint(val, probe_floor);
     } else if (key == "probepernode") {
       read_uint(val, probe_per_node);
-    } else if (key == "pv") {
-      // canonical: 最短と確かめた詰みの手順を、USI の順で決定的に選び直す。kh（既定）: KomoringHeights の手順のまま
-      if (val == "canonical") {
-        canon_default = true;
-      } else if (val == "kh") {
-        canon_default = false;
-      } else {
-        bad_arg = true;
-      }
     } else {
       // 知らない引数は誤り（消した引数を黙って無視しない）
       bad_arg = true;
@@ -1129,14 +1096,13 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
   // まとめ流しが書き換える USI のオプション（抜けるときに戻す。Threads と USI_Hash は isready で効くので、
   // まとめ流しの値のまま）
   std::vector<std::pair<std::string, std::string>> saved_options;
-  for (const char* name : {"PvInterval", "NodesLimit", "ExactNodesLimit"}) {
+  for (const char* name : {"PvInterval", "NodesLimit"}) {
     saved_options.emplace_back(name, static_cast<std::string>(Options[name]));
   }
   Options["Threads"] = std::to_string(threads);
   Options["USI_Hash"] = std::to_string(hash_mb);
   Options["PvInterval"] = std::string("0");
   Options["NodesLimit"] = std::string("0");
-  Options["ExactNodesLimit"] = std::string("true");
   komori::detail::g_probe_steps_floor = probe_floor;
   komori::detail::g_probe_steps_per_node = probe_per_node;
   is_ready();
@@ -1165,6 +1131,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
       }
       g_option.Reload(Options);
       g_option.silent = false;
+      g_option.exact_nodes_limit = false;
       g_option.root_max_len = -1;
       komori::g_rule_f2.store(false);
       g_pawn_drop_mate_legal = false;
@@ -1177,6 +1144,7 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     }
   } batch_state_guard{saved_options};
   g_option.silent = true;
+  // 1 ノード単位の打ち切り（時間では切らない）。まとめ流しでは常に入れる（USI のオプションは 2026-12-18 に外した）
   g_option.exact_nodes_limit = true;
 
   std::ifstream in_file;
@@ -1219,10 +1187,6 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     std::uint64_t nodes = default_nodes;
     int rulef = rulef_default;
     BatchExtra extra;
-    extra.ufz_allow = ufz_default;
-    extra.canonical = canon_default;
-    extra.maxlen = maxlen_default;
-    extra.multipv = multipv_default;
     // 例外は使えない（-fno-exceptions）ので、読み取りはどれも誤りを値で返す
     auto error = BatchParse(line, extra, id, sfen, moves, nodes, rulef);
     // 打ち歩詰めの扱いは、問いの手（moves）を読む前に決める（緩めた規則では打ち歩詰めの手も合法）
