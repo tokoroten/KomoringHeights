@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include "../../usi.h"
+#include "check_depth.hpp"
 #include "komoring_heights.hpp"
 #include "move_picker.hpp"
 #include "node.hpp"
@@ -305,6 +306,9 @@ void Thread::search() {
 //                "keepTable" (true: do not clear the table before this question; MultiPV children share it too),
 //                "post" ("None" (default) | "UpperBound" | "MinLength": the shortening after the search; a question
 //                field only, so one process serves TSUME's verdict and length questions and they share the table).
+//                "checkDepth" (the ply cap, 1-255: instead of the mate search, the maximum number of consecutive checks,
+//                check_depth.hpp and docs/tsume/OPTIONS.md; answer "verdict": "checkDepth", "checks", "checkPly", "exact",
+//                "capped", "budgetOut", "mate", "nodes", "table"; the KomoringHeights table is not touched).
 // Output fields: "id", "verdict" ("mate" | "nomate" | "notWithin" (maxlen) | "unknown" | "error"), "state" (root
 //                NodeState), "nodes", "rootOr", "pv" and "pvComplete" (mate only; the PV is replayed from the root and is
 //                complete when every move is legal and it ends in mate, under rule F2 when rulef != 0), "mateLen" (mate
@@ -568,6 +572,8 @@ struct BatchExtra {
   /// TSUME の解のグラフも答える（"graph": true。問いの欄だけ。rulef=1 で、攻方の手番の根、multipv なし）
   bool graph{false};
   std::uint64_t multipv{0};
+  /// TSUME fork (2026-12-18): 王手の続く最大の深さ（"checkDepth": 手数の上限、1 以上。check_depth.hpp）。0 = 普通の問い
+  std::uint64_t check_depth{0};
 };
 
 std::optional<std::string> BatchParse(const std::string& line,
@@ -627,6 +633,13 @@ std::optional<std::string> BatchParse(const std::string& line,
     } else {
       return std::string{"bad graph (true or false)"};
     }
+  }
+  if (obj.count("checkDepth")) {
+    const auto v = komori::tjson::DecodeUint(obj["checkDepth"]);
+    if (!v || *v == 0 || *v > 255) {
+      return std::string{"bad checkDepth (the ply cap, 1 to 255)"};
+    }
+    extra.check_depth = *v;
   }
   if (obj.count("keepTable")) {
     extra.keep_table = (obj["keepTable"] == "true" || obj["keepTable"] == "1");
@@ -1200,6 +1213,13 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     if (!error && extra.graph && !IsPosOrNode(pos)) {
       error = std::string{"graph needs an attack root (attacker to move)"};
     }
+    if (!error && extra.check_depth > 0 &&
+        (extra.multipv > 0 || extra.graph || extra.maxlen >= 0 || extra.canonical || extra.list_moves)) {
+      error = std::string{"checkDepth takes no multipv, graph, maxlen, pv or listMoves"};
+    }
+    if (!error && extra.check_depth > 0 && !IsPosOrNode(pos)) {
+      error = std::string{"checkDepth needs an attack root (attacker to move)"};
+    }
     g_graph_mode = false;
     if (id.empty()) {
       id = "null";
@@ -1207,6 +1227,28 @@ void tsume_batch_cmd(Position& pos, std::istringstream& is, StateListPtr& states
     if (error) {
       *out << "{\"id\":" << id << ",\"verdict\":\"error\",\"error\":" << komori::tjson::Quote(*error) << "}"
            << std::endl;
+      continue;
+    }
+
+    if (extra.check_depth > 0) {
+      // 王手の続く最大の深さ（check_depth.hpp）。KomoringHeights の探索も置換表も使わない（表は次の問いにそのまま残る）。
+      // 規約 F は当てない（無駄合も応手）。打ち歩詰めは ufz に従う
+      const auto t0 = std::chrono::steady_clock::now();
+      const std::string root_sfen = pos.sfen();
+      komori::check_depth::Searcher cd{nodes};
+      const auto r = cd.Run(pos, static_cast<std::uint32_t>(extra.check_depth));
+      std::ostringstream os;
+      os << "{\"id\":" << id << ",\"verdict\":\"checkDepth\",\"rootSfen\":" << komori::tjson::Quote(root_sfen)
+         << ",\"plyCap\":" << extra.check_depth << ",\"checks\":" << r.checks
+         << ",\"checkPly\":" << (r.checks == 0 ? 0 : 2 * r.checks - 1) << ",\"exact\":" << (r.exact ? "true" : "false")
+         << ",\"capped\":" << (r.capped ? "true" : "false") << ",\"budgetOut\":" << (r.budget_out ? "true" : "false")
+         << ",\"mate\":" << (r.mate ? "true" : "false") << ",\"nodes\":" << r.nodes << ",\"table\":" << r.table;
+      if (extra.ufz_allow) {
+        os << ",\"ufz\":\"allow\"";
+      }
+      os << ",\"ms\":"
+         << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() << "}";
+      *out << os.str() << std::endl;
       continue;
     }
 

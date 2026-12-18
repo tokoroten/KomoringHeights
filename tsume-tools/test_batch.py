@@ -116,6 +116,13 @@ only them.
  35. in= / out= (2026-12-18, docs/tsume/OPTIONS.md): questions read from a file and answered into a file equal the
      stdin / stdout answers but for wall times; an in= file that does not exist stops the batch with "cannot open".
      TEST_BATCH_ONLY=files runs only this check.
+ 36. "checkDepth" (2026-12-18, check_depth.hpp, docs/tsume/OPTIONS.md): the maximum number of consecutive checks.
+     A root with no check is 0 (exact, 0 nodes); P*1b alone and G alone are 1; the repetition case (R8d K9b R9d K8a
+     is the root again) is 2 at ply caps 7 and 63; a 5,000-node budget on a lone rook in hand stops with budgetOut,
+     exactly 5,000 nodes and the same answer twice; a mate in 1 is capped with mate true (checks 32 at cap 63, 2 at
+     cap 3); pawn-drop mate counts only under ufz allow; bad fields, a defence root and multipv / maxlen with it are
+     errors; a checkDepth question between a question and its keepTable follower changes nothing in their answers.
+     TEST_BATCH_ONLY=checkdepth runs only this check.
 Runs the engine at BELOW_NORMAL priority without a console window.
 """
 import json
@@ -779,6 +786,67 @@ def files_check(binary, hash_mb):
     return int(not ok)
 
 
+def check_depth_check(binary, hash_mb):
+    """Check 36: the "checkDepth" question field (the maximum number of consecutive checks)."""
+    rep = '1k1s5/9/9/R8/9/9/9/9/9 b - 1'
+    ufz = '7pk/9/6S2/7N1/9/9/9/9/9 b P2rb4g3s3n4l16p 1'
+    mate1 = '4k4/9/4P4/9/9/9/9/9/9 b G2r2b3g4s4n4l17p 1'
+    qs = [{'id': 'none', 'sfen': '8k/9/9/9/9/9/9/9/9 b - 1', 'checkDepth': 63},
+          {'id': 'pawn', 'sfen': '8k/9/9/9/9/9/9/9/9 b P 1', 'checkDepth': 63},
+          {'id': 'gold', 'sfen': '8k/9/9/9/9/9/9/9/9 b G 1', 'checkDepth': 63},
+          {'id': 'rep7', 'sfen': rep, 'checkDepth': 7},
+          {'id': 'rep63', 'sfen': rep, 'checkDepth': 63},
+          {'id': 'budget', 'sfen': '8k/9/9/9/9/9/9/9/9 b R 1', 'checkDepth': 63, 'nodes': 5000},
+          {'id': 'budget2', 'sfen': '8k/9/9/9/9/9/9/9/9 b R 1', 'checkDepth': 63, 'nodes': 5000},
+          {'id': 'mate', 'sfen': mate1, 'checkDepth': 63},
+          {'id': 'mate3', 'sfen': mate1, 'checkDepth': 3},
+          {'id': 'ufzForbid', 'sfen': ufz, 'checkDepth': 5},
+          {'id': 'ufzAllow', 'sfen': ufz, 'checkDepth': 5, 'ufz': 'allow'},
+          {'id': 'bad0', 'sfen': rep, 'checkDepth': 0},
+          {'id': 'bad256', 'sfen': rep, 'checkDepth': 256},
+          {'id': 'badStr', 'sfen': rep, 'checkDepth': '63'},
+          {'id': 'mpv', 'sfen': rep, 'checkDepth': 63, 'multipv': 1},
+          {'id': 'maxlen', 'sfen': rep, 'checkDepth': 63, 'maxlen': 5},
+          {'id': 'defence', 'sfen': rep, 'moves': ['9d8d'], 'checkDepth': 63}]
+    a = {r['id']: r for r in run_batch(binary, [json.dumps(q) for q in qs], hash_mb, 'nodes=1000000', raw=True,
+                                       timeout=600)}
+    problems = []
+
+    def want(i, **kv):
+        got = {k: a[i].get(k) for k in kv}
+        if got != kv:
+            problems.append((i, got))
+
+    want('none', verdict='checkDepth', checks=0, checkPly=0, exact=True, capped=False, budgetOut=False, nodes=0)
+    want('pawn', checks=1, checkPly=1, exact=True, capped=False)
+    want('gold', checks=1, exact=True)
+    want('rep7', checks=2, checkPly=3, exact=True, capped=False, plyCap=7)
+    want('rep63', checks=2, exact=True, capped=False)
+    want('budget', budgetOut=True, exact=False, capped=False, nodes=5000)
+    if {k: v for k, v in a['budget'].items() if k not in ('id', 'ms')} != \
+            {k: v for k, v in a['budget2'].items() if k not in ('id', 'ms')} or a['budget']['checks'] < 2:
+        problems.append(('budget repeat', a['budget'], a['budget2']))
+    want('mate', checks=32, checkPly=63, capped=True, mate=True, exact=False, budgetOut=False)
+    want('mate3', checks=2, checkPly=3, capped=True, mate=True)
+    want('ufzForbid', mate=False)
+    want('ufzAllow', mate=True, capped=True, ufz='allow')
+    for i in ('bad0', 'bad256', 'badStr', 'mpv', 'maxlen', 'defence'):
+        want(i, verdict='error')
+    # the check-depth search does not touch KomoringHeights' table: a question, then its keepTable follower, with and
+    # without a checkDepth question in between
+    q1 = {'id': 'q1', 'sfen': '7pk/9/6S2/7N1/9/9/9/9/9 b BP2rb4g3s3n4l16p 1', 'post': 'MinLength', 'nodes': 200000}
+    q2 = dict(q1, id='q2', keepTable=True, rulef=1, pv='canonical')
+    cd = {'id': 'cd', 'sfen': rep, 'checkDepth': 63}
+    drop = lambda r: {k: v for k, v in r.items() if k not in ('ms', 'clearMs')}  # noqa: E731
+    plain = [drop(r) for r in run_batch(binary, [json.dumps(q) for q in (q1, q2)], hash_mb, raw=True)]
+    mixed = [drop(r) for r in run_batch(binary, [json.dumps(q) for q in (q1, cd, q2)], hash_mb, raw=True)]
+    if [mixed[0], mixed[2]] != plain:
+        problems.append(('keepTable', plain, mixed))
+    ok = not problems
+    print(f'36. checkDepth: {len(qs) + 5} questions, problems {problems[:4]}', 'ok' if ok else 'FAIL')
+    return int(not ok)
+
+
 def main():
     binary = sys.argv[1]
     hash_mb = int(sys.argv[2]) if len(sys.argv) > 2 else 1024
@@ -800,6 +868,10 @@ def main():
         sys.exit(1 if fails else 0)
     if os.environ.get('TEST_BATCH_ONLY') == 'files':
         fails = files_check(binary, hash_mb)
+        print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
+        sys.exit(1 if fails else 0)
+    if os.environ.get('TEST_BATCH_ONLY') == 'checkdepth':
+        fails = check_depth_check(binary, hash_mb)
         print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
         sys.exit(1 if fails else 0)
     if os.environ.get('TEST_BATCH_ONLY') == 'threads':
@@ -1279,6 +1351,7 @@ def main():
     fails += graph_check(binary, hash_mb)
     fails += boundary_check(binary, hash_mb)
     fails += files_check(binary, hash_mb)
+    fails += check_depth_check(binary, hash_mb)
     print('RESULT', 'PASS' if fails == 0 else f'{fails} FAIL')
     sys.exit(1 if fails else 0)
 

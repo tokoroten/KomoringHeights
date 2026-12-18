@@ -56,6 +56,48 @@ question field only, like the four removed here.
 | `listMoves` | driver (`regionReplies`, rule G) | checks 14, 34 |
 | `keepTable` | driver (every question of a row but the first) | checks 27, 28, 34 |
 | `graph` | driver (sound rows' solution, preflight probe) | check 33 |
+| `checkDepth` (added 2026-12-18, branch `tsume/checkdepth-1218`) | driver (`item_run.py`, no-mate rows: one question per row) | check 36, unit tests `CheckDepthTest` |
+
+## `checkDepth` (2026-12-18)
+
+Owner 2026-12-18: for a proven no-mate, also say how long the attacker can keep checking (a no-mate whose root has no
+check is worthless as a training negative; a deep one "looks mateable but is not"). The question
+`{"sfen": ..., "checkDepth": <ply cap>, "nodes": <budget>}` runs `source/engine/user-engine/check_depth.hpp` instead of
+the mate search. It does not use KomoringHeights' search or table (a `keepTable` question after it sees the table the
+question before it left; check 36), and it ignores `rulef` and `post`; `ufz` applies (pawn-drop mate is illegal unless
+allowed). `multipv`, `graph`, `maxlen`, `pv` and `listMoves` with it are errors, and so is a defence root.
+
+Definition. k = the largest number of consecutive attacker checks the attacker can force, the defender replying to keep
+it small. Attacker moves: every legal check (drops, promotions and non-promotions; pawn-drop mate excluded); when the
+attacker's own king is in check, its legal evasions that give check. Defender moves: every legal evasion (futile
+interpositions included: rule F does not apply). A check with no evasion is mate, worth +infinity. k = 0 when the
+root has no legal check; `checkPly` = 2k - 1 (0 when k = 0).
+
+Repetition. A position (board, hands, side to move: `Position::key()`) equal to one earlier on the current path, the
+root included, ends the line, and the move that reached it is not counted (連続王手の千日手 is forbidden for the
+attacker; a defender's reply that repeats ends the attacker's run the same way). Example (check 36): on
+`1k1s5/9/9/R8/9/9/9/9/9 b - 1`, R8d K9b R9d K8a is the root again, so k = 2; without the rule the rook goes on.
+
+Search. Iterative deepening on d = 1, 2, ...: P(d) = "the attacker can force at least d checks", a depth-first AND/OR
+search (mate counts as any number). The answer is the largest d proven; `exact` when P(d + 1) was disproven. Caps: the
+ply cap (k <= (cap + 1) / 2, 32 at 63) and the question's `nodes` (positions entered by a move, over every iteration;
+0 = unlimited, and the table then has no bound either). One thread, node budget only. When P((cap + 1) / 2) is
+proven (`capped`), a second search with the remaining budget asks whether the attacker can force mate within that many
+checks (`mate`).
+
+Table and GHI. Only disproofs are stored ("P(d) false for every d >= ub" per position; for the mate search "no mate
+within d checks for every d <= lb"), and only when the disproof used no repetition with a position above the stored one
+on the path (a repetition with the position itself or below it belongs to its own subtree). Such a disproof holds on
+every path: another path only adds ancestors, i.e. more repetitions, which only cut attacker lines. Proofs are not
+stored (a proof found on one path may run through a position that is an ancestor on another path); they are found
+again in each iteration, and only the last proving check of an attack position is kept as a move-ordering hint. The
+answer is therefore the exact path-dependent value of the definition; `CheckDepthTest` compares it with a search
+without table that follows the definition literally (fixed positions and 120 random small positions at caps up to 7,
+three of them changed by the repetition rule).
+
+Answer: `{"id", "verdict": "checkDepth", "rootSfen", "plyCap", "checks", "checkPly", "exact", "capped", "budgetOut"
+(the budget stopped P(checks + 1), or the mate search), "mate", "nodes", "table" (disproofs stored), "ufz" (only when
+allowed), "ms"}`. `checks` is a lower bound unless `exact`; with `capped` it is the cap.
 
 ## Removed on 2026-12-18 and why
 
