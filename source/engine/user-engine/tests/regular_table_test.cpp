@@ -171,3 +171,25 @@ TEST_F(RegularTableTest, SaveLoad) {
 TEST_F(RegularTableTest, Capacity) {
   EXPECT_EQ(tt_.Capacity(), 2604);
 }
+
+TEST_F(RegularTableTest, LoadIntoFullTable) {
+  // 空きのない表へ読み込んでも終わる（入りきらない分は読まない）
+  komori::tt::RegularTable src;
+  src.Resize(334);
+  src.Clear();
+  const auto board_key{0x334334334334334ull};
+  const auto hand = MakeHand<PAWN>();
+  auto p = src.PointerOf(board_key);
+  p->Init(board_key, hand);
+  p->UpdateUnknown(334, 1, 1, komori::tt::detail::kTTSaveAmountThreshold + 1, komori::BitSet64::Full(), 0x334,
+                   HAND_ZERO);
+  std::stringstream ss;
+  src.Save(ss);
+
+  Key key = 1;
+  for (auto&& entry : tt_) {
+    entry.Init(key++, hand);
+  }
+  tt_.Load(ss);
+  EXPECT_FALSE(tt_.PointerOf(board_key)->IsFor(board_key, hand));
+}

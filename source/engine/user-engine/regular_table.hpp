@@ -379,9 +379,15 @@ class RegularTable {
       is.read(reinterpret_cast<char*>(&entry), sizeof(entry));
 
       auto ptr = PointerOf(entry.BoardKey());
-      for (; !ptr->IsNull(); ++ptr) {
+      std::size_t steps = 0;
+      for (; !ptr->IsNull() && steps < ptr.Size(); ++ptr, ++steps) {
       }
-      *ptr = entry;
+      if (ptr->IsNull()) {
+        *ptr = entry;
+      } else {
+        // 空きが無い（読み込む前から表が埋まっていた）。残りは読まない
+        break;
+      }
     }
 
     return is;
