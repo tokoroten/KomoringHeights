@@ -104,3 +104,27 @@ fill a shared table with exact facts (a "lazy SMP" of the F1 phase with ABDADA-s
   second time and report a phantom finish; thread 0 then destroyed the stack-owned `OracleShared` while a helper still
   used it (integer division by zero in `ShardOf`, about 1 run in 2 of the replay at threads=8). Fix: a helper starts
   from the current generation.
+- Cycle set v10 (148 rows, stage 1: 20M per question, hash 256), 1 thread × 8 workers against 4 threads × 4 workers:
+  no verdict changed between settled statuses (126 rows settled on both: same status, reasons, matePly and main
+  line); 7 rows went to unknown at 4 threads (3 sound, 4 yozume) because the budget is counted over all threads and
+  the helpers' nodes count; the yozume evidence lines (`lenMinimal: false`, not canonical) differ, as expected.
+  Nodes per question about 1.7x, wall 234 s -> 156 s.
+
+## 5. Unofficial timings on the PC (5950X, other load possible; not a benchmark)
+
+Same node budget, hash 8192, one process per question. Five stage-3 rows that stay unknown at 100M
+(01f236c7, 076f4d30, 2f4b019a at 13 plies, 02ed86dc, 0317677f at 15 plies):
+
+| threads | wall at 100M (s) | speed-up (median) | CPU / wall | peak RSS |
+| --- | --- | --- | --- | --- |
+| 1 | 109-284 | 1 | 1.0 | 10.0-10.3 GB |
+| 4 | 58-164 | 1.8 | 2.7 | 10.1-10.5 GB |
+| 8 | 41-92 | 2.7 (2.6-3.1) | 4.1 | 10.1-10.4 GB |
+
+Verdicts and mateLen equal across 1 / 4 / 8 threads (all mate, 13 / 15, not yet minimal at 100M).
+At 8 threads: 1G took 550 s (01f236c7, still unknown) and 294 s (0317677f, settled at 396M pvNodes with a canonical
+15-ply line); 2G took 934 s (01f236c7, still unknown), peak RSS 10.5 GB. A slow row (0317677f: 92 s per 100M at 8 threads) would need about
+1,800 s for 2G. The settled row 2d009dfd (62.6M pvNodes at one thread, 100 s) took 10-36 s at 8 threads.
+Memory does not grow with threads: the F1 table and move cache are shared; only the per-thread memos are split.
+Five settled stage-3 rows (2d009dfd, 1a571b91, 1e066e33, 086c6d6b, 04e1de3c; 500M budget) at 8 threads: all canonical,
+mateLen and main line equal to the vast 1-thread records, 19-36 s each.
