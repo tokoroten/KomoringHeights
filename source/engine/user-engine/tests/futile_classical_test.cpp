@@ -151,4 +151,16 @@ TEST_F(FutileClassicalTest, UsiKeyMatchesStringOrder) {
     EXPECT_EQ(USI::move(moves[i]), strings[i].first);
   }
 }
+// 純粋な詰み（無駄合を除かずに示した詰み）の優越: 同じ盤面と手番で、攻方の持ち駒が多い局面は、表から詰みと答える
+TEST_F(FutileClassicalTest, PureMateDominance) {
+  komori::futile_classical::Oracle oracle{0};
+  TestNode a{"4k4/9/4P4/9/9/9/9/9/9 b G2r2b3g4s4n4l17p 1", true};
+  ASSERT_EQ(oracle.Mate(*a, 1), Tri::kYes);  // G*5b
+  const auto nodes = oracle.Nodes();
+  TestNode b{"4k4/9/4P4/9/9/9/9/9/9 b GP2r2b3g4s4n4l16p 1", true};
+  EXPECT_EQ(oracle.Mate(*b, 1), Tri::kYes);
+  EXPECT_EQ(oracle.Nodes(), nodes);  // 探索せずに答えた
+  TestNode c{"4k4/9/4P4/9/9/9/9/9/9 b P2r2b4g4s4n4l16p 1", true};  // 金が無い: 優越しない
+  EXPECT_EQ(oracle.Mate(*c, 1), Tri::kNo);
+}
 }  // namespace

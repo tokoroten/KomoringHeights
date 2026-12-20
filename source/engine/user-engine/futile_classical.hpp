@@ -224,10 +224,23 @@ class Oracle {
     auto it = table_.find(key);
     if (it != table_.end()) {
       if (bound >= it->second.mate_min) {
+        pure_ = bound >= it->second.pure_min;
         return Tri::kYes;
       }
       if (bound <= it->second.refuted_max) {
         return Tri::kNo;
+      }
+    }
+    // 純粋な詰み（無駄合を 1 つも除かずに示した詰み）の優越: 盤面と手番が同じで、
+    // 攻方の持ち駒が同じか多い局面が b' <= bound 手以内に純粋に詰むなら、この局面も bound 手以内に詰む
+    const Key board = n.BoardKey();
+    const Hand hand = n.OrHand();
+    if (const auto d = dominance_.find(board); d != dominance_.end()) {
+      for (const auto& [held, b] : d->second) {
+        if (b <= bound && hand_is_equal_or_superior(hand, held)) {
+          pure_ = true;
+          return Tri::kYes;
+        }
       }
     }
     if ((budget_ != 0 && nodes_ >= budget_) || (stop_ && stop_())) {
@@ -235,7 +248,9 @@ class Oracle {
       return Tri::kUnknown;
     }
     ++nodes_;
+    pure_ = false;
     const Tri r = n.IsOrNode() ? Attack(n, bound) : Defense(n, bound);
+    const bool pure = r == Tri::kYes && pure_;
     if (r != Tri::kUnknown) {
       if (table_.size() >= caps_.table && table_.find(key) == table_.end()) {
         table_.clear();  // 上限: 空にして続ける（決定的）
@@ -243,10 +258,15 @@ class Oracle {
       auto& e = table_[key];
       if (r == Tri::kYes) {
         e.mate_min = std::min(e.mate_min, bound);
+        if (pure) {
+          e.pure_min = std::min(e.pure_min, bound);
+          RecordDominance(board, hand, bound);
+        }
       } else {
         e.refuted_max = std::max(e.refuted_max, bound);
       }
     }
+    pure_ = pure;
     return r;
   }
 
@@ -272,7 +292,30 @@ class Oracle {
   struct Entry {
     int mate_min{std::numeric_limits<int>::max()};
     int refuted_max{-1};
+    int pure_min{std::numeric_limits<int>::max()};  ///< 純粋に詰むと分かった最小の手数
   };
+
+  /// 盤面ごとに覚える (攻方の持ち駒, 純粋に詰む最小の手数) の数（古いものから捨てる）。
+  static constexpr std::size_t kDominanceEntries = 32;
+  /// 優越の表が覚える盤面の数の上限（超えたら空にする）
+  static constexpr std::size_t kDominanceBoards = (std::size_t{1} << 17) / 8 * 7;
+
+  void RecordDominance(Key board, Hand hand, int bound) {
+    if (dominance_.size() >= kDominanceBoards && dominance_.find(board) == dominance_.end()) {
+      dominance_.clear();
+    }
+    auto& entries = dominance_[board];
+    for (auto& [held, b] : entries) {
+      if (held == hand) {
+        b = std::min(b, bound);
+        return;
+      }
+    }
+    if (entries.size() >= kDominanceEntries) {
+      entries.erase(entries.begin());
+    }
+    entries.emplace_back(hand, bound);
+  }
 
   Tri Child(Node& n, Move m, int bound) {
     n.DoMove(m);
@@ -282,13 +325,16 @@ class Oracle {
   }
 
   /// 表だけで分かる答え（分からなければ kUnknown）
-  Tri Known(Key key, int bound) const {
+  Tri Known(Key key, int bound, bool* pure = nullptr) const {
     if (bound < 0) {
       return Tri::kNo;
     }
     const auto it = table_.find(key);
     if (it != table_.end()) {
       if (bound >= it->second.mate_min) {
+        if (pure != nullptr) {
+          *pure = bound >= it->second.pure_min;
+        }
         return Tri::kYes;
       }
       if (bound <= it->second.refuted_max) {
@@ -337,23 +383,29 @@ class Oracle {
     const auto moves_ptr = Moves(n);
     const auto& moves = *moves_ptr;
     for (const Move m : moves) {
-      if (Known(n.KeyAfter(m), bound - 1) == Tri::kYes) {
+      bool pure = false;
+      if (Known(n.KeyAfter(m), bound - 1, &pure) == Tri::kYes) {
+        pure_ = pure;
         return Tri::kYes;
       }
     }
     if (shortcut_ && (bound >= 3 || !f1_)) {
       const Tri t = shortcut_(n, bound);
       if (t != Tri::kUnknown) {
+        pure_ = false;  // 近道の詰みは F2 の証明（無駄合を除いているかもしれない）
         return t;
       }
     }
     Tri result = Tri::kNo;
+    bool pure = false;
     for (const auto i : Order(n, moves, true, bound)) {
       result = Or3(result, Child(n, moves[i], bound - 1));
       if (result == Tri::kYes) {
+        pure = pure_;
         break;
       }
     }
+    pure_ = pure;
     return result;
   }
 
@@ -375,7 +427,9 @@ class Oracle {
     const auto replies_ptr = Moves(n);
     const auto& replies = *replies_ptr;
     if (replies.empty()) {
-      // 応手が無い（F2 では、無駄合だけの局面も応手が無い）。王手されていなければ詰みではない
+      // 応手が無い（F2 では、無駄合だけの局面も応手が無い）。王手されていなければ詰みではない。
+      // 合法手がまったく無い詰みだけが純粋（F2 で無駄合を除いた詰みは純粋でない）
+      pure_ = MoveList<LEGAL_ALL>(n.Pos()).size() == 0;
       return n.Pos().in_check() ? Tri::kYes : Tri::kNo;
     }
     if (bound <= 0) {
@@ -384,6 +438,7 @@ class Oracle {
     if (!f1_ && shortcut_) {
       const Tri t = shortcut_(n, bound);
       if (t != Tri::kUnknown) {
+        pure_ = false;
         return t;
       }
     }
@@ -395,12 +450,16 @@ class Oracle {
         }
       }
       Tri result = Tri::kYes;
+      bool pure = true;
       for (const auto i : Order(n, replies, false, bound)) {
         result = And3(result, Child(n, replies[i], bound - 1));
+        pure = pure && pure_;
         if (result == Tri::kNo) {
           break;
         }
       }
+      // F2 が応手を除いていたら純粋でない
+      pure_ = result == Tri::kYes && pure && MoveList<LEGAL_ALL>(n.Pos()).size() == replies.size();
       return result;
     }
     return CreditLineNode(n, replies, line, bound);
@@ -413,6 +472,7 @@ class Oracle {
       return Tri::kNo;
     }
     Tri result = Tri::kYes;
+    bool pure = true;  // 無駄合（F1）を 1 つも使わず、子がどれも純粋に詰む
     // 打つ手でない応手（USI の順では打つ手より先）。どれかが表で詰まないと分かれば、それで決まる
     for (const Move m : replies) {
       if (!line.Interposes(m) && Known(n.KeyAfter(m), bound - 1) == Tri::kNo) {
@@ -425,6 +485,7 @@ class Oracle {
         continue;
       }
       result = And3(result, Child(n, m, bound - 1));
+      pure = pure && pure_;
       if (result == Tri::kNo) {
         return Tri::kNo;
       }
@@ -443,16 +504,19 @@ class Oracle {
           have_witness = true;
         }
         if (And3(credit, witness) == Tri::kYes) {
+          pure = false;
           continue;  // 無駄合（F1）
         }
       }
       const Tri child = Child(n, m, bound - 1);
+      pure = pure && child == Tri::kYes && pure_;
       const Tri saved = credit == Tri::kNo ? Tri::kNo : And3(credit, have_witness ? witness : Tri::kUnknown);
       result = And3(result, Or3(child, saved));
       if (result == Tri::kNo) {
         return Tri::kNo;
       }
     }
+    pure_ = result == Tri::kYes && pure;
     return result;
   }
 
@@ -478,6 +542,10 @@ class Oracle {
   Hint hint_;
   bool f1_;
   Caps caps_;
+  /// 最後に返した kYes が純粋な詰みか（無駄合を 1 つも除かずに示した詰み）
+  bool pure_{false};
+  /// 純粋な詰みの優越の表: 盤面（手番込み）→ (攻方の持ち駒, 純粋に詰む最小の手数)
+  std::unordered_map<Key, std::vector<std::pair<Hand, int>>> dominance_;
   std::unordered_map<Key, std::shared_ptr<const MoveVec>> moves_;
   std::uint64_t nodes_{0};
   bool exhausted_{false};
