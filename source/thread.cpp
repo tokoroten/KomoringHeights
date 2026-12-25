@@ -5,6 +5,14 @@
 
 ThreadPool Threads;		// Global object
 
+#if defined(TSUME_SINGLE_THREAD)
+// TSUME fork: wasm 版（source/wasm/README.md）。探索スレッドは 1 本で、start_searching() を呼んだ側で同期に走る
+Thread::Thread(size_t n) : idx(n) { searching = false; }
+Thread::~Thread() {}
+void Thread::start_searching() { searching = true; search(); searching = false; }
+void Thread::wait_for_search_finished() {}
+void Thread::idle_loop() {}
+#else
 Thread::Thread(size_t n) : idx(n) , stdThread(&Thread::idle_loop, this)
 {
 	// スレッドはsearching == trueで開始するので、このままworkerのほう待機状態にさせておく
@@ -22,6 +30,7 @@ Thread::~Thread()
 	start_searching();
 	stdThread.join();
 }
+#endif
 
 // このクラスが保持している探索で必要なテーブル(historyなど)をクリアする。
 void Thread::clear()
@@ -46,6 +55,7 @@ void Thread::clear()
 #endif
 }
 
+#if !defined(TSUME_SINGLE_THREAD)
 // 待機していたスレッドを起こして探索を開始させる
 void Thread::start_searching()
 {
@@ -98,6 +108,8 @@ void Thread::idle_loop() {
 		search();
 	}
 }
+
+#endif
 
 // スレッド数を変更する。
 void ThreadPool::set(size_t requested)

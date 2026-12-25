@@ -274,3 +274,4 @@ comments.md
 
 compile_commands.json
 .cache/
+build-wasm/

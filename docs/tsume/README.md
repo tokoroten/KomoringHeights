@@ -22,6 +22,8 @@ YANEURAOU_EDITION=USER_ENGINE OBJDIR=../build/obj TARGET=../build/kh-tsume`.
 The docker image was made with `docker run` + `apt-get install -y --no-install-recommends g++ make` + `docker commit`
 (BuildKit could not resolve the local base image by id).
 
+WebAssembly (one thread, in a Web Worker): `source/wasm/README.md`.
+
 ## Determinism
 
 - **Library-independent sort** (`portable_sort.hpp`). `LocalExpansion` sorted children with `std::sort`, whose order of

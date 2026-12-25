@@ -343,6 +343,7 @@ void is_ready(bool skipCorruptCheck)
 	auto thread_end = false;
 
 	// 定期的な改行送信用のスレッド
+#if !defined(TSUME_SINGLE_THREAD)
 	auto th = std::thread([&] {
 		// スレッドが起動した
 		thread_started = true;
@@ -368,6 +369,7 @@ void is_ready(bool skipCorruptCheck)
 	while (!thread_started)
 		Tools::sleep(100);
 
+#endif
 	// --- Keep Alive的な処理ここまで ---
 
 	// スレッドを先に生成しないとUSI_Hashで確保したメモリクリアの並列化が行われなくて困る。

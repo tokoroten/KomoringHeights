@@ -40,7 +40,9 @@ class Thread
 	bool exit = false , searching = true;
 
 	// stack領域を増やしたstd::thread
+#if !defined(TSUME_SINGLE_THREAD)
 	NativeThread stdThread;
+#endif
 
 public:
 
